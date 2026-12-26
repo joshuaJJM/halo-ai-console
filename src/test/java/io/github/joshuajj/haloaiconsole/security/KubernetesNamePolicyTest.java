@@ -35,4 +35,13 @@ class KubernetesNamePolicyTest {
     assertThat(KubernetesNamePolicy.canonicalName("job", first))
       .isNotEqualTo(KubernetesNamePolicy.canonicalName("job", second));
   }
+
+  @Test
+  void ownerNamespacesNeverReuseSafeLegacySlugs() {
+    assertThat(KubernetesNamePolicy.canonicalOwnerName("alice-test"))
+      .isNotEqualTo(KubernetesNamePolicy.legacyName("owner", "alice.test"));
+    assertThat(KubernetesNamePolicy.canonicalOwnerName("alice.test"))
+      .isNotEqualTo(KubernetesNamePolicy.canonicalOwnerName("alice-test"));
+  }
+
 }

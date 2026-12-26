@@ -24,6 +24,16 @@ public final class KubernetesNamePolicy {
   }
 
   /**
+   * Owner namespaces are always hashed. Unlike general identifiers, a valid user name may still
+   * collide with another user's historical slug (for example {@code alice.test} and
+   * {@code alice-test}).
+   */
+  public static String canonicalOwnerName(String raw) {
+    var source = emptyToDefault(raw, "owner");
+    return "owner-" + sha256Hex("owner\u0000" + source).substring(0, DIGEST_HEX_LENGTH);
+  }
+
+  /**
    * Preserves the historical lossy result only for compatibility lookups. Never use for new keys.
    */
   public static String legacyName(String prefix, String raw) {

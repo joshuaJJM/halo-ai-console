@@ -11,14 +11,23 @@ metadata:
       ["plugin:halo-ai-console:view","plugin:halo-ai-console:manage-own"]
 rules:
   - apiGroups: ["console.api.aifoundation.halo.run"]
-    resources: ["model-options", "models", "models/*"]
+    resources: ["model-options"]
     verbs: ["get", "list"]
   - apiGroups: ["console.api.halo-ai-console.halo.run"]
-    resources:
-      ["sessions-with-messages", "sessions", "sessions/snapshot", "call-logs", "audit-logs", "settings",
-       "assets", "image-caches", "jobs", "jobs/events", "jobs/cancel", "me",
-       "models/generate-text"]
-    verbs: ["get", "list", "create", "update", "delete"]
+    resources: ["sessions-with-messages", "call-logs", "settings", "assets", "image-caches", "jobs", "jobs/events"]
+    verbs: ["get", "list"]
+  - apiGroups: ["console.api.halo-ai-console.halo.run"]
+    resources: ["me"]
+    verbs: ["get", "delete"]
+  - apiGroups: ["console.api.halo-ai-console.halo.run"]
+    resources: ["sessions"]
+    verbs: ["delete"]
+  - apiGroups: ["console.api.halo-ai-console.halo.run"]
+    resources: ["sessions/snapshot", "settings"]
+    verbs: ["update"]
+  - apiGroups: ["console.api.halo-ai-console.halo.run"]
+    resources: ["image-caches", "jobs/cancel", "models/generate-text"]
+    verbs: ["create"]
   # Halo treats collection POSTs with a name but no subresource as non-resource URLs.
   - nonResourceURLs:
       - "/apis/console.api.halo-ai-console.halo.run/v1alpha1/attachments/upload"
@@ -62,7 +71,7 @@ rules:
   - apiGroups: ["console.api.halo-ai-console.halo.run"]
     resources:
       ["call-logs", "audit-logs", "migration/status", "global-settings"]
-    verbs: ["get", "list", "create", "update", "delete"]
+    verbs: ["get", "list"]
   - nonResourceURLs:
       - "/apis/console.api.halo-ai-console.halo.run/v1alpha1/migration/legacy"
     verbs: ["create"]

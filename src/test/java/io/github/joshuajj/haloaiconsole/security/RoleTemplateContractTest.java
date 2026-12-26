@@ -19,10 +19,14 @@ class RoleTemplateContractTest {
     var role = role("role-template-halo-ai-console-view-and-manage-own");
     var resources = resourcesFor(role, API_GROUP);
     assertThat(resources).contains(
-      "sessions-with-messages", "sessions", "sessions/snapshot", "call-logs", "audit-logs",
+      "sessions-with-messages", "sessions", "sessions/snapshot", "call-logs",
       "settings", "assets", "image-caches", "jobs", "jobs/events", "jobs/cancel", "me",
       "models/generate-text");
-    assertThat(resources).doesNotContain("global-settings", "migration/status");
+    assertThat(resources).doesNotContain("global-settings", "migration/status", "audit-logs");
+    assertThat(verbsFor(role, "call-logs")).containsExactlyInAnyOrder("get", "list");
+    assertThat(verbsFor(role, "sessions/snapshot")).containsExactly("update");
+    assertThat(verbsFor(role, "jobs/cancel")).containsExactly("create");
+    assertThat(verbsFor(role, "me")).containsExactlyInAnyOrder("get", "delete");
 
     var nonResourceUrls = nonResourceUrls(role);
     assertThat(nonResourceUrls).contains(
@@ -43,6 +47,17 @@ class RoleTemplateContractTest {
     assertThat(nonResourceUrls(audit)).isEmpty();
     assertThat(nonResourceUrls(admin))
       .containsExactly("/apis/console.api.halo-ai-console.halo.run/v1alpha1/migration/legacy");
+  }
+
+  @SuppressWarnings("unchecked")
+  private List<String> verbsFor(Map<String, Object> role, String resource) {
+    var result = new ArrayList<String>();
+    for (var rule : (List<Map<String, Object>>) role.get("rules")) {
+      if (((List<?>) rule.getOrDefault("resources", List.of())).contains(resource)) {
+        result.addAll((List<String>) rule.get("verbs"));
+      }
+    }
+    return result;
   }
 
   @SuppressWarnings("unchecked")

@@ -22,7 +22,9 @@ Halo AI Console 是一个由社区维护的 Halo Console 插件，基于 AI Foun
 
 The plugin source lives in [`plugin-halo-ai-console`](plugin-halo-ai-console/).
 
-Current plugin version: `0.4.1-alpha.16`.
+Current plugin version: `0.4.1-alpha.18`.
+
+Back up the database and export personal data before upgrading. New records use account-bound v2 keys. Unverified older sessions and personal stores are retained but require administrator verification. See [PRIVACY.md](PRIVACY.md).
 
 ## Requirements
 
@@ -39,7 +41,7 @@ The plugin descriptor declares AI Foundation as the required dependency `>=1.0.1
 The next release artifact will be:
 
 ```text
-halo-ai-console-0.4.1-alpha.16.jar
+halo-ai-console-0.4.1-alpha.18.jar
 ```
 
 The `dist/` directory keeps only immutable historical packaged jars for quick download and regression comparison. It does not contain unreleased development builds.
@@ -72,9 +74,9 @@ For implementation details, permissions, storage behavior, third-party resources
 ### 安装和配置
 
 1. 安装并启用 AI Foundation，配置至少一个语言/多模态模型和一个图像生成模型。
-2. 生成测试包后安装 `halo-ai-console-0.4.1-alpha.16.jar`。从 `0.3.5` 热升级后，请在 Halo 插件页执行一次"重载插件"；也可以重启 Halo，以刷新后端组件和前端资源。旧页面必须刷新后才能保存会话。该 alpha 版本仅用于测试，不应覆盖任何已发布制品。
+2. 升级前请备份数据库、导出个人数据并确认本地草稿已同步。生成测试包后安装 `halo-ai-console-0.4.1-alpha.18.jar`，重载插件并刷新旧页面。此版使用独立的 v2 存储键，缺少归属证明的旧会话和个人库会保留但暂不显示。请先阅读[核验及回滚说明](PRIVACY.md#旧数据核验与回滚)。该版本仅用于测试。
 3. 在 Halo 插件设置中配置默认模型、允许使用的模型、并发与配额、图片大小和 Job/日志保留策略。
-4. 为用户授予 Halo AI 角色；需要查看全部审计记录或迁移旧数据时，再授予对应的管理员权限。
+4. 普通角色可查看本人调用摘要。本人审计详情需要审计角色，全站审计及旧扩展迁移需要插件管理员权限。
 
 ### 费用
 

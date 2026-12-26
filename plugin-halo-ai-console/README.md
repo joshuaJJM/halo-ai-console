@@ -19,8 +19,7 @@ This project is not an official Halo project and does not use the official Halo 
 - Supports session rename, delete, global session/message/tag/favorite search, conversation-level tags, favorites, message editing, stop generation, retry, Markdown/plain-text copy, export, drag-and-drop upload, simple text-file ingestion, token estimates, conversation summaries, and context compression.
 - Uploads user images through a plugin backend proxy before forwarding them to the Halo attachment library. The per-image size limit is checked before the Halo upload call and again when session/image-cache metadata is saved.
 - Automatically or manually compresses old messages when needed. The summary is saved into session memory so later model calls keep the important facts even when old message rows are not included.
-- Detects legacy `AiChatSession` / `AiChatMessage` / call-log / image-cache extension objects, prompts the user to migrate them into the per-user ConfigMap store, and records a backend migration marker so the prompt does not repeat across browsers.
-- Legacy extension objects are copied but not deleted when Halo reports missing indices for the old extension types. The migration still returns success with `legacyDeleteSkipped` and `deleteWarnings` so the new store is usable without risking data loss.
+- Migration from legacy extension objects is blocked on runtimes without a supported export path. Existing objects are not deleted. This is separate from the historical ConfigMap verification procedure.
 - Renders Markdown, code blocks, lightweight Mermaid flowcharts, and common LaTeX fragments with local bundled assets. Rendered HTML is sanitized before insertion with bundled official DOMPurify `3.4.15` and falls back to a strict allow-list sanitizer before the script finishes loading; no external MathJax, highlight.js, or DOMPurify CDN is used.
 - Backend jobs enforce the plugin global settings for model allow-list, context limits, generated image size, image-cache retention, and combined reasoning/output length. The persistent per-user/per-day ConfigMap is the cross-instance source of truth for concurrent reservations, request timestamps, and daily token usage; the JVM `usageStates` map is only a local cache/fast-path and is never the sole quota authority. Limit violations return `429 Too Many Requests` where applicable.
 
@@ -67,7 +66,7 @@ The plugin installs these role templates:
 - Chat and image requests use backend job endpoints. The backend owns the AI Foundation stream and writes partial/final assistant output back into the session store, so closing the browser does not lose the model response.
 - `POST /jobs/{name}/cancel` cancels the running backend subscription when the user clicks stop.
 - The upload proxy prevents oversized images on the normal plugin path. Users who independently have direct Halo attachment upload permission may still call Halo's attachment API outside this plugin; enforce a Halo-level upload limit too if that must be impossible.
-- Job state and call logs are written to separate ConfigMaps to reduce lost updates between streaming job writes and log writes. Existing per-user store records are still read for backward compatibility.
+- Job state and call logs are written to separate ConfigMaps. Only verified legacy records are eligible for access. Job settlement retries use a stable log ID and a per-day receipt to avoid duplicate charges.
 - Prompt token usage is estimated on the backend from the actual request messages sent to AI Foundation. The frontend estimate is only for display.
 - Daily token usage is maintained in per-user/per-day usage records, so quota checks do not depend on the visible call-log page size.
 - Per-minute request windows, running-job reservations, and daily token usage are persisted in Halo ConfigMaps and updated with optimistic-lock retries, so limits also apply across multiple Halo instances.
@@ -76,9 +75,9 @@ The plugin installs these role templates:
 
 ## Build Artifact
 
-Current plugin version: `0.4.1-alpha.16`.
+Current plugin version: `0.4.1-alpha.18`.
 
-Next packaged jar: `halo-ai-console-0.4.1-alpha.16.jar`.
+Next packaged jar: `halo-ai-console-0.4.1-alpha.18.jar`.
 
 Historical packaged jars are committed under the repository `dist/` directory for quick download and regression comparison.
 
@@ -86,7 +85,7 @@ Historical packaged jars are committed under the repository `dist/` directory fo
 
 Halo AI Console 是社区维护的 Halo Console 插件，不是 Halo 官方插件。它通过 AI Foundation 发现模型并执行聊天、图像生成和多模态任务。用户选择“默认”时，使用的是 AI Foundation 中对应能力的默认模型：普通聊天使用语言模型，带图片输入时使用多模态模型，`/image` 或图像模式使用图像生成模型。
 
-从 `0.3.5` 升级到 `0.4.1-alpha.16` 后，请在 Halo 插件页执行一次“重载插件”，或重启 Halo，以刷新后端组件和前端资源。会话快照 API 现在要求客户端提交服务端版本；旧标签页和外部客户端必须刷新并携带 `_baseVersion`。插件 ID、权限和资源 GVK 保持不变。`alpha.16` 对不安全或过长的存储标识使用 SHA-256 派生名称；旧名称会继续被读取并原位更新，不会自动删除或迁移现有 ConfigMap。该 alpha 版本仅用于测试，不能替换已发布制品。
+升级到 `0.4.1-alpha.18` 前请备份数据库并完成个人导出，重载插件后刷新所有旧页面。会话快照仍要求 `_baseVersion`。新数据使用独立 v2 键，旧数据需按[隐私说明](../PRIVACY.md#旧数据核验与回滚)核验。普通用户调用摘要使用 `GET /call-logs`，审计详情和全站日志需要相应角色。该 alpha 版本仅用于测试，不能替换已发布制品。
 
 插件本身免费。使用模型可能产生由 AI Foundation 中配置的第三方服务商收取的 API 费用，费用由 Halo 站点管理员承担。停用相关模型、删除 API 配置或禁用插件即可停止新的调用。
 

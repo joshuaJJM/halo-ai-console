@@ -8,7 +8,8 @@
   const sessionTargetApi = window.HaloAiSessionTarget;
   const sessionVersionApi = window.HaloAiSessionVersion;
   const jobStatusApi = window.HaloAiJobStatus;
-  const ownerCache = window.HaloAiOwnerCache?.createOwnerCache(localStorage);
+  const ownerCache = window.HaloAiOwnerCache?.createOwnerCache(localStorage, "halo-ai-console-v2");
+  const HISTORY_WARNING = "部分旧数据缺少账号归属证明，已保留但暂不显示。请联系管理员核验。";
 
   if (!sessionTargetApi || !sessionVersionApi || !jobStatusApi || !ownerCache) {
     throw new Error("Halo AI Console 前端状态模块未正确打包。");
@@ -50,9 +51,11 @@
     const { data } = await axios.get(`${CHAT_API}/me/identity`);
     const owner = String(data?.owner || "").trim();
     if (!owner) throw new Error("无法确认当前登录用户，已停止读取本地聊天缓存。");
-    const activated = ownerCache.setOwner(owner);
+    const accountKey = String(data?.accountKey || "");
+    if (!accountKey) throw new Error("账号校验信息缺失，请刷新插件后重试。");
+    const activated = ownerCache.setOwner(accountKey);
     cacheOwner = activated.owner;
-    cacheCapabilities = { canViewAllLogs: Boolean(data?.canViewAllLogs) };
+    cacheCapabilities = { canViewAllLogs: Boolean(data?.canViewAllLogs), canViewAudit: Boolean(data?.canViewAudit) };
     return { owner, changed: activated.changed, ...cacheCapabilities };
   }
 
@@ -567,14 +570,18 @@
   }
 
   async function loadSettingsFromDb() {
+    const account = cacheOwner;
     const { data } = await axios.get(`${CHAT_API}/settings`);
+    if (!account || account !== cacheOwner) throw new Error("账号已变化，请刷新页面。");
     const settings = { ...loadSettings(), ...(data || {}) };
     saveSettings(settings);
     return settings;
   }
 
   async function saveSettingsToDb(settings) {
+    const account = cacheOwner;
     const { data } = await axios.put(`${CHAT_API}/settings`, settings);
+    if (!account || account !== cacheOwner) throw new Error("账号已变化，请刷新页面。");
     const saved = { ...loadSettings(), ...(data || settings) };
     saveSettings(saved);
     return saved;
@@ -880,6 +887,7 @@
       jobs: "Job",
       usage: "用量记录",
       auditLogs: "审计日志",
+      unverified: "历史数据核验",
       personalStore: "个人设置与缓存",
     };
     return labels[resource] || resource || "未知资源";
@@ -1278,7 +1286,9 @@
 
       async function loadDbSessions() {
         try {
+          const account = cacheOwner;
           const { data } = await axios.get(`${CHAT_API}/sessions-with-messages`);
+          if (!account || account !== cacheOwner) return;
           if (Array.isArray(data)) {
             const pendingSyncs = loadPendingSessionSyncs();
             const restoredConflicts = Object.fromEntries(Object.entries(pendingSyncs)
@@ -2910,7 +2920,8 @@
           conversationTags.value.length ? h("div", { class: "conversation-tags" }, conversationTags.value.map((tag) =>
             h("button", { type: "button", onClick: () => { sessionQuery.value = tag; } }, `#${tagLabel(tag)}`)
           )) : null,
-          (error.value || Object.keys(syncConflicts.value).length) ? h("div", { class: "ai-chat-notices" }, [
+          (settings.value.hasUnverifiedData || error.value || Object.keys(syncConflicts.value).length) ? h("div", { class: "ai-chat-notices" }, [
+            settings.value.hasUnverifiedData ? h("div", { class: "readonly-note" }, HISTORY_WARNING) : null,
             error.value ? h("div", { class: "ai-chat-error" }, error.value) : null,
             Object.keys(syncConflicts.value).length ? h("div", { class: "ai-chat-conflicts" }, [
               h("strong", "以下会话存在未处理的同步冲突："),
@@ -2978,27 +2989,28 @@
       const logs = ref([]);
       const logScope = ref("own");
       const canViewAllLogs = ref(false);
+      const canViewAudit = ref(false);
       const logError = ref("");
       const dataMessage = ref("");
       const Button = components.VButton || "button";
       let identityCheck = null;
       let settingsHydrated = false;
       const refreshLogs = async () => {
+        const scope = logScope.value;
+        const account = cacheOwner;
         try {
-          const endpoint = logScope.value === "all" ? "audit-logs/all" : "audit-logs";
+          const endpoint = scope === "all" ? "audit-logs/all" : scope === "audit" ? "audit-logs" : "call-logs";
           const { data } = await axios.get(`${CHAT_API}/${endpoint}`);
+          if (account !== cacheOwner || scope !== logScope.value) return;
           if (Array.isArray(data)) {
             logs.value = data;
-            saveCallLogs(data);
+            if (scope === "own") saveCallLogs(data);
           }
           logError.value = "";
         } catch (err) {
-          if (logScope.value === "all") {
-            canViewAllLogs.value = false;
-            logScope.value = "own";
-            logError.value = err?.response?.status === 403 ? "当前用户没有查看全部调用记录的权限。" : "无法读取全部调用记录。";
-            refreshLogs();
-          }
+          if (account !== cacheOwner || scope !== logScope.value) return;
+          logs.value = [];
+          logError.value = err?.response?.status === 403 ? "没有查看该记录的权限。" : "无法读取调用记录，请稍后重试。";
         }
       };
       const load = async () => {
@@ -3014,7 +3026,12 @@
         settings.value.olderBatchSize = Math.max(10, Math.min(100, Number(settings.value.olderBatchSize) || 40));
         settings.value.autoCompressPercent = Math.max(50, Math.min(98, Number(settings.value.autoCompressPercent) || 85));
         settings.value.memoryText = String(settings.value.memoryText || "").slice(0, 20000);
-        settings.value = await saveSettingsToDb(settings.value);
+        try {
+          settings.value = await saveSettingsToDb(settings.value);
+          logError.value = "";
+        } catch (cause) {
+          logError.value = cause?.response?.data?.detail || "无法保存设置，请稍后重试。";
+        }
       };
       const clearLogs = () => {
         logs.value = [];
@@ -3025,7 +3042,9 @@
         try {
           const { data } = await axios.get(`${CHAT_API}/me/export`);
           downloadText(`halo-ai-console-data-${Date.now()}.json`, JSON.stringify(data, null, 2));
-          dataMessage.value = "导出完成。日志和 Job 各最多包含 10,000 条，附件文件本身不会包含在导出文件中。";
+          dataMessage.value = data?.partialExport
+            ? "已导出可确认归属的数据。部分历史记录未导出，请联系管理员核验。附件仅包含引用。"
+            : "导出完成。日志和 Job 各最多包含 10,000 条，附件文件本身不会包含在导出文件中。";
         } catch (cause) {
           dataMessage.value = `个人数据导出失败：${cause?.response?.data?.detail || cause?.message || "请求失败"}`;
         }
@@ -3036,7 +3055,7 @@
           const { data } = await axios.delete(`${CHAT_API}/me/data`);
           const failures = Array.isArray(data?.failures) ? data.failures : [];
           if (failures.length) {
-          const details = failures.map((item) => `${resourceLabel(item.resource)}：${item.error || "删除失败"}`).join("；");
+            const details = failures.map((item) => `${resourceLabel(item.resource)}：${item.error || "删除失败"}`).join("；");
             dataMessage.value = `个人数据已部分删除，仍有 ${failures.length} 项失败：${details}。请修复后重试。Halo 附件库中的上传文件不会由此操作删除，请前往附件管理单独删除。`;
             return;
           }
@@ -3048,19 +3067,25 @@
         }
       };
       const clearSensitiveSettingsView = () => {
+        settingsHydrated = false;
         settings.value = defaultPersonalSettings();
         logs.value = [];
         canViewAllLogs.value = false;
+        canViewAudit.value = false;
         logScope.value = "own";
         dataMessage.value = "";
       };
       const checkSettingsOwner = () => {
         if (identityCheck) return identityCheck;
         identityCheck = activateOwnerCache()
-          .then(({ canViewAllLogs: allowed, changed }) => {
+          .then(({ canViewAllLogs: allowed, canViewAudit: audit, changed }) => {
             if (changed) clearSensitiveSettingsView();
             canViewAllLogs.value = allowed;
-            if (!allowed) logScope.value = "own";
+            canViewAudit.value = audit;
+            if ((!allowed && logScope.value === "all") || (!audit && logScope.value === "audit")) {
+              logs.value = [];
+              logScope.value = "own";
+            }
             return Promise.all([changed || !settingsHydrated ? load() : Promise.resolve(), refreshLogs()]);
           })
           .catch((cause) => {
@@ -3084,6 +3109,7 @@
         h("style", AI_CHAT_CSS),
         h("section", { class: "settings-panel" }, [
           h("h1", "AI 聊天设置"),
+          settings.value.hasUnverifiedData ? h("p", { class: "readonly-note" }, HISTORY_WARNING) : null,
           h("label", [h("span", "初始渲染消息数"), h("input", {
             type: "number",
             min: 20,
@@ -3128,13 +3154,18 @@
         ]),
         h("section", { class: "settings-panel" }, [
           h("div", { class: "settings-title-row" }, [
-            h("h2", "AI 调用审计"),
+            h("h2", "AI 调用记录"),
             h("div", { class: "settings-actions" }, [
               h(Button, {
                 size: "sm",
                 type: logScope.value === "own" ? "primary" : "secondary",
                 onClick: () => { logScope.value = "own"; refreshLogs(); },
-              }, () => "我的审计"),
+              }, () => "我的调用"),
+              canViewAudit.value ? h(Button, {
+                size: "sm",
+                type: logScope.value === "audit" ? "primary" : "secondary",
+                onClick: () => { logScope.value = "audit"; refreshLogs(); },
+              }, () => "我的审计") : null,
               canViewAllLogs.value ? h(Button, {
                 size: "sm",
                 type: logScope.value === "all" ? "primary" : "secondary",
@@ -3150,7 +3181,7 @@
               h("strong", `${log.owner || "当前用户"} · ${operationLabel(log.operation || log.type)}`),
               h("span", `${log.model || "-"} · Token 约 ${log.totalTokens || 0}`),
               h("span", `${new Date(log.time).toLocaleString()} · ${log.durationMs || 0} 毫秒`),
-              h("span", `${log.ipAddress || "-"} · ${clientLabel(log.browser)} / ${clientLabel(log.operatingSystem)}`),
+              log.ipAddress || log.browser ? h("span", `${log.ipAddress || "-"} · ${clientLabel(log.browser)} / ${clientLabel(log.operatingSystem)}`) : null,
               h("small", `${statusLabel(log.status)} · ${log.sessionTitle || log.sessionId || ""}`),
             ])))
             : h("p", "暂无审计记录。"),
