@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "check": "node --check main.js && node --check src/job-status.cjs && node --check src/session-target.cjs && node --check src/session-version.cjs && node --check src/owner-cache.cjs && node --check src/personal-data.cjs && node --check src/account-client.cjs",
+    "check": "node --check main.js && node --check src/job-status.cjs && node --check src/session-target.cjs && node --check src/session-version.cjs && node --check src/owner-cache.cjs && node --check src/personal-data.cjs && node --check src/account-client.cjs && node --check src/model-selection.cjs",
     "test": "node --test test/*.test.cjs"
   },
   "devDependencies": {

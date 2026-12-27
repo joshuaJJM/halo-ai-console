@@ -75,3 +75,4 @@ jobs:
           test -f "$artifact"
           unzip -p "$artifact" plugin.yaml | grep "version: \"${version}\""
           unzip -l "$artifact" | grep 'ui/main.js'
+          (cd build/libs && sha256sum --check "halo-ai-console-${version}.jar.sha256")

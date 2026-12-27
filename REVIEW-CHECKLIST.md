@@ -4,6 +4,8 @@ This project uses AI-assisted implementation. Automated checks establish repeata
 
 ## Code Review
 
+The [review evidence](verification/APP-REVIEW.md) maps the previous review concerns to source files, tests and manual checks. Verify the [listing](MARKETPLACE.md) against the exact JAR, including the version, compatibility ranges, dependency link, fee disclosure and upgrade instructions. Leave the boxes below unchecked until a human reviewer has completed them.
+
 - [ ] Review the complete diff and confirm every changed API is implemented by the declared Halo and AI Foundation versions.
 - [ ] Review all authorization rules and backend permission checks for least privilege.
 - [ ] Review owner scoping for sessions, Jobs, logs, settings, exports, deletion, caches, and usage records.

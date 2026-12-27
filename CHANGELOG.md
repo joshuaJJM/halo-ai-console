@@ -2,7 +2,27 @@
 
 本项目遵循 Semantic Versioning。历史制品一经发布即保持不变。
 
-## [0.4.1-beta.2] - 2026-12-27 (unpublished candidate)
+## [0.4.1-beta.3] - 2026-12-27 (unpublished candidate)
+
+### Fixed
+
+- 修复删除个人数据成功后立即刷新仍可能看到原会话的问题。Halo 已标记删除的记录不再参与读取、导出和任务恢复。同一记录尚在删除时，写入返回 409，提示稍后重试。
+- 修复普通用户在 AI Foundation 1.0.1 下选择“默认”却调用列表首项的问题。普通角色新增默认模型名称只读权限。无法确认默认项时提示手动选择，实际调用仍由服务端执行白名单和配额检查。
+
+### Changed
+
+- 更新应用市场说明、人工复核清单及安装前检查，明确模型费用、附件保留、权限和历史数据核验流程。
+- 构建会核对安装示例与包内版本、许可证及前端入口，自动生成 SHA-256 校验文件。CI 会单独核对校验值。
+
+### Compatibility
+
+- Halo `>=2.25.0`，AI Foundation `>=1.0.1`。本次修复沿用已有存储格式。
+
+### Breaking Changes
+
+- 从 0.3.5 升级时先备份数据库、导出并同步草稿，升级 AI Foundation，刷新控制台。历史记录需要管理员核验，新记录使用 v2 键。会话写入需要 `_baseVersion`，审计详情需要单独授权。详见[升级与回滚说明](https://github.com/joshuaJJM/halo-ai-console/blob/main/PRIVACY.md#旧数据核验与回滚)。
+
+## [0.4.1-beta.2] - 2026-12-27 (local verification only)
 
 ### Fixed
 

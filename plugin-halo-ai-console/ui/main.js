@@ -12,10 +12,11 @@
   const HISTORY_WARNING = "部分旧数据缺少账号归属证明，已保留但暂不显示。请联系管理员核验。";
 
   if (!sessionTargetApi || !sessionVersionApi || !jobStatusApi || !createOwnerCache
-    || !window.HaloAiPersonalData || !window.HaloAiAccountClient) {
+    || !window.HaloAiPersonalData || !window.HaloAiAccountClient || !window.HaloAiModelSelection) {
     throw new Error("Halo AI Console 前端状态模块未正确打包。");
   }
   const { EXPORT_LIMITS, exportNotice, deletionResult } = window.HaloAiPersonalData;
+  const { normalizeOption, modelPool, defaultModel } = window.HaloAiModelSelection;
 
   const API = "/apis/console.api.aifoundation.halo.run/v1alpha1";
   const CHAT_API = "/apis/console.api.halo-ai-console.halo.run/v1alpha1";
@@ -634,53 +635,6 @@
       : removeCache(PENDING_SESSION_KEY);
   }
 
-  function normalizeOption(item) {
-    const annotations = item.metadata?.annotations || item.annotations || {};
-    const isDefault = item.default === true
-      || item.isDefault === true
-      || item.defaultModel === true
-      || item.spec?.default === true
-      || item.status?.default === true
-      || annotations["ai.halo.run/default"] === "true"
-      || annotations["aifoundation.halo.run/default"] === "true";
-    return {
-      name: item.name || item.metadata?.name || item.value,
-      label: item.displayName || item.label || item.name || item.metadata?.name || item.modelId,
-      modelType: String(item.modelType || item.type || item.spec?.modelType || "").toLowerCase(),
-      enabled: item.enabled !== false && item.available !== false,
-      isDefault,
-      raw: item,
-    };
-  }
-
-  function isImageModelType(type) {
-    const value = String(type || "").toLowerCase().replace(/[-_\s]/g, "");
-    return value === "image" || value === "imagegeneration" || value === "texttoimage";
-  }
-
-  function isLanguageModelType(type) {
-    const value = String(type || "").toLowerCase().replace(/[-_\s]/g, "");
-    return !value || value === "language" || value === "chat" || value === "multimodal" || value === "vision";
-  }
-
-  function isMultimodalModel(model) {
-    const raw = model?.raw || {};
-    const type = String(model?.modelType || "").toLowerCase().replace(/[-_\s]/g, "");
-    return type === "multimodal"
-      || type === "vision"
-      || raw.multimodal === true
-      || raw.vision === true
-      || raw.supportsVision === true
-      || raw.supportsImage === true
-      || raw.capabilities?.vision === true
-      || raw.capabilities?.multimodal === true
-      || raw.capabilities?.imageInput === true
-      || raw.capabilities?.language?.imageInput === true
-      || raw.spec?.multimodal === true
-      || raw.spec?.vision === true
-      || raw.spec?.supportsImage === true;
-  }
-
   function normalizeSession(session) {
     return {
       id: session.id || uid("chat"),
@@ -932,6 +886,9 @@
       const mode = ref("chat");
       const modelName = ref("default");
       const models = ref([]);
+      const modelSlots = ref(null);
+      const modelLoadError = ref("");
+      let modelRequest = 0;
       const files = ref([]);
       const loading = ref(false);
       const error = ref("");
@@ -1001,34 +958,38 @@
       const conversationTags = computed(() => current.value?.tags || []);
       const visibleMessages = computed(() => showFavoritesOnly.value ? favoriteMessages.value : renderedMessages.value);
       const hiddenMessageCount = computed(() => Math.max(0, (current.value?.messages?.length || 0) - visibleMessageCount.value));
-      const allowedModelSet = computed(() => {
-        const allowed = Array.isArray(globalSettings.value.allowedModels) ? globalSettings.value.allowedModels : [];
-        return new Set(allowed.filter(Boolean));
+      const pools = computed(() => ({
+        chat: modelPool(models.value, globalSettings.value, "chat"),
+        multimodal: modelPool(models.value, globalSettings.value, "multimodal"),
+        image: modelPool(models.value, globalSettings.value, "image"),
+      }));
+      const languageModels = computed(() => pools.value.chat);
+      const multimodalModels = computed(() => pools.value.multimodal);
+      const chatInputKind = computed(() => {
+        const session = current.value;
+        // Preview the same recent context sent to the model, including previously attached images.
+        const draft = { role: "user", content: "…", files: files.value, createdAt: Date.now() };
+        const messages = contextMessages([...(session?.messages || []), draft], session?.contextClearedAt || 0);
+        const withImage = messages.some((message) =>
+          message.files?.some((file) => String(file.mediaType || "").startsWith("image/"))
+          || message.images?.some((image) => String(image || "").startsWith("data:image/")));
+        return withImage ? "multimodal" : "chat";
       });
-      const allowedModels = computed(() => models.value.filter((item) => item.enabled && (!allowedModelSet.value.size || allowedModelSet.value.has(item.name))));
-      const customDefaultModel = (modeKey, nameKey, pool) => {
-        if (globalSettings.value?.[modeKey] !== "custom") return null;
-        const name = String(globalSettings.value?.[nameKey] || "");
-        return pool.find((item) => item.name === name) || null;
-      };
-      const languageModels = computed(() => allowedModels.value.filter((item) => isLanguageModelType(item.modelType)));
-      const multimodalModels = computed(() => languageModels.value.filter((item) => isMultimodalModel(item)));
-      const imageModels = computed(() => allowedModels.value.filter((item) => isImageModelType(item.modelType)));
-      const defaultLanguageModel = computed(() =>
-        customDefaultModel("defaultLanguageModelMode", "defaultLanguageModel", languageModels.value)
-        || languageModels.value.find((item) => item.isDefault)
-        || languageModels.value[0]);
-      const defaultMultimodalModel = computed(() =>
-        customDefaultModel("defaultMultimodalModelMode", "defaultMultimodalModel", multimodalModels.value)
-        || multimodalModels.value.find((item) => item.isDefault)
-        || multimodalModels.value[0]);
-      const defaultImageModel = computed(() =>
-        customDefaultModel("defaultImageModelMode", "defaultImageModel", imageModels.value)
-        || imageModels.value.find((item) => item.isDefault)
-        || imageModels.value[0]);
-      const activeModel = computed(() => {
-        if (modelName.value !== "default") return allowedModels.value.find((item) => item.name === modelName.value);
-        return mode.value === "image" ? defaultImageModel.value : defaultLanguageModel.value;
+      const composerKind = computed(() =>
+        mode.value === "image" || /^\/image\b/i.test(input.value.trim()) ? "image" : chatInputKind.value);
+      const composerPool = computed(() => pools.value[composerKind.value]);
+      const composerDefault = computed(() =>
+        defaultModel(composerPool.value, globalSettings.value, modelSlots.value, composerKind.value));
+      const activeModel = computed(() => modelName.value === "default"
+        ? composerDefault.value : composerPool.value.find((item) => item.name === modelName.value));
+      const modelWarning = computed(() => {
+        if (modelLoadError.value) return modelLoadError.value;
+        if (activeModel.value || !models.value.length) return "";
+        const type = composerKind.value === "image" ? "图像生成" : composerKind.value === "multimodal" ? "支持图片输入的语言" : "语言";
+        if (!composerPool.value.length) return `没有可用的${type}模型，请联系管理员检查启用状态及允许列表。`;
+        if (modelName.value !== "default") return `已选模型当前不可用，请手动选择${type}模型。`;
+        const reason = modelSlots.value ? "默认模型未配置或不适用于当前输入" : "无法读取 AI Foundation 默认模型";
+        return `${reason}，请手动选择${type}模型或刷新模型列表。`;
       });
       const contextLimit = computed(() => modelContextLimit(activeModel.value));
       const contextUsed = computed(() => {
@@ -1041,8 +1002,10 @@
       const contextRemaining = computed(() => Math.max(0, contextLimit.value - contextUsed.value));
       const contextUsedPercent = computed(() => Math.min(100, Math.round((contextUsed.value / Math.max(1, contextLimit.value)) * 100)));
       const selectableModels = computed(() => [
-        { label: "默认", value: "default" },
-        ...allowedModels.value.map((item) => ({ label: `${item.label}（${modelTypeLabel(item.modelType)}）`, value: item.name })),
+        { label: composerDefault.value ? `默认（${composerDefault.value.label}）` : "默认（不可用）", value: "default" },
+        ...(modelName.value !== "default" && !activeModel.value
+          ? [{ label: "原选择不可用", value: modelName.value, disabled: true }] : []),
+        ...composerPool.value.map((item) => ({ label: `${item.label}（${modelTypeLabel(item.modelType)}）`, value: item.name })),
       ]);
 
       function allowSessionWrite(sessionId, notify = true) {
@@ -1401,9 +1364,6 @@
       async function loadDbGlobalSettings() {
         globalSettings.value = { ...defaultGlobalSettings(), ...(settings.value.modelPolicy || {}) };
         settings.value = { ...settings.value, imageMaxSizeMb: globalSettings.value.imageMaxSizeMb || settings.value.imageMaxSizeMb };
-        if (modelName.value !== "default" && !allowedModels.value.some((item) => item.name === modelName.value)) {
-          modelName.value = "default";
-        }
       }
 
       async function migrateLegacyStorageIfNeeded() {
@@ -1629,19 +1589,26 @@
       async function refreshModels() {
         const account = chatAccount;
         if (!ownsChat(account)) return;
+        const request = ++modelRequest;
+        modelLoadError.value = "";
+        modelSlots.value = null;
+        models.value = [];
         try {
-          const { data } = await axios.get(`${API}/model-options?enabled=true`);
-          if (!ownsChat(account)) return;
+          const [options, defaults] = await Promise.allSettled([
+            axios.get(`${API}/model-options?enabled=true`, { timeout: 15000 }),
+            axios.get(`${API}/default-model-slots`, { timeout: 15000 }),
+          ]);
+          if (!ownsChat(account) || request !== modelRequest) return;
+          if (options.status !== "fulfilled") throw options.reason;
+          const data = options.value.data;
           const items = Array.isArray(data) ? data : data.items || [];
           models.value = items.map(normalizeOption).filter((item) => item.name);
-          if (modelName.value !== "default" && !allowedModels.value.some((item) => item.name === modelName.value)) {
-            modelName.value = "default";
-          }
-          if (!models.value.length) error.value = "AI Foundation 没有可用模型，请先配置并启用模型。";
-          if (models.value.length && !allowedModels.value.length) error.value = "管理员没有允许当前用户使用任何模型，请检查插件设置。";
+          const slots = defaults.status === "fulfilled" ? defaults.value.data : null;
+          if (slots && typeof slots === "object" && !Array.isArray(slots)) modelSlots.value = slots;
+          if (!models.value.length) modelLoadError.value = "AI Foundation 没有可用模型，请先配置并启用模型。";
         } catch (_) {
-          if (!ownsChat(account)) return;
-          error.value = "无法读取 AI Foundation 模型列表，请确认 AI Foundation 已安装、启用，并授予当前用户权限。";
+          if (!ownsChat(account) || request !== modelRequest) return;
+          modelLoadError.value = "无法读取 AI Foundation 模型列表，请确认 AI Foundation 已安装、启用，并授予当前用户权限。";
         }
       }
 
@@ -1868,18 +1835,16 @@
         }
       }
 
-      function resolveModel(kind, hasImageInput = false) {
-        if (modelName.value !== "default") return modelName.value;
-        const model = kind === "image"
-          ? defaultImageModel.value
-          : (hasImageInput ? (defaultMultimodalModel.value || defaultLanguageModel.value) : defaultLanguageModel.value);
-        if (model?.name) return model.name;
-        const pool = kind === "image" ? imageModels.value : (hasImageInput ? multimodalModels.value : languageModels.value);
-        if (!pool.length) throw new Error(kind === "image" ? "没有可用的图像生成模型。" : "没有可用的语言/多模态模型。");
-        return pool[0].name;
+      function resolveModel(kind, requestedModel) {
+        const pool = pools.value[kind];
+        const name = requestedModel || modelName.value;
+        const model = name === "default" && !requestedModel
+          ? defaultModel(pool, globalSettings.value, modelSlots.value, kind) : pool.find((item) => item.name === name);
+        if (!model) throw new Error("模型未配置、已停用或不支持当前输入，请检查设置或手动选择模型。");
+        return model.name;
       }
 
-      function toUiMessages(messages, contextClearedAt, session = current.value) {
+      function contextMessages(messages, contextClearedAt) {
         const valid = messages.filter((item) => {
           if (item.role !== "user" && item.role !== "assistant") return false;
           if (contextClearedAt && (item.createdAt || 0) < contextClearedAt) return false;
@@ -1889,7 +1854,11 @@
           return text || hasFiles;
         });
         const latestUserIndex = valid.map((item) => item.role).lastIndexOf("user");
-        const scoped = latestUserIndex >= 0 ? valid.slice(Math.max(0, latestUserIndex - 6)) : valid.slice(-8);
+        return latestUserIndex >= 0 ? valid.slice(Math.max(0, latestUserIndex - 6)) : valid.slice(-8);
+      }
+
+      function toUiMessages(messages, contextClearedAt, session = current.value) {
+        const scoped = contextMessages(messages, contextClearedAt);
         const mapped = scoped.map((item) => {
           const content = typeof item.content === "string" ? item.content.trim() : "";
           const parts = [
@@ -2245,7 +2214,7 @@
         if (!requestMessages.length) throw new Error("没有可发送的有效消息，请重新输入内容后再试。");
         const hasImageInput = requestMessages.some((message) => message.parts?.some((part) =>
           part.type === "file" && String(part.mediaType || "").startsWith("image/")));
-        const model = requestedModel || resolveModel("chat", hasImageInput);
+        const model = resolveModel(hasImageInput ? "multimodal" : "chat", requestedModel);
         const assistant = {
           id: uid("assistant"), role: "assistant", content: "", reasoning: "", reasoningOpen: true,
           generation: { type: "chat", model }, createdAt: Date.now(),
@@ -2312,7 +2281,7 @@
       async function sendImage(prompt, attachedFiles, target = sessionTarget(current.value), requestedModel = "", lifecycle = {}) {
         const session = resolveSessionTarget(target);
         if (!session) return;
-        const model = requestedModel || resolveModel("image");
+        const model = resolveModel("image", requestedModel);
         const startedAt = Date.now();
         const payload = {
           prompt,
@@ -2396,7 +2365,7 @@
 
       async function send() {
         const prompt = input.value.trim();
-        if (!prompt || loading.value) return;
+        if (!prompt || loading.value || !activeModel.value) return;
         if (!current.value || !allowSessionWrite(current.value.id)) return;
         const target = sessionTarget(current.value);
         const session = resolveSessionTarget(target);
@@ -2676,6 +2645,8 @@
         mode.value = "chat";
         modelName.value = "default";
         models.value = [];
+        modelSlots.value = null;
+        modelLoadError.value = "";
         error.value = reason;
         dragActive.value = false;
         contextCompressing.value = false;
@@ -2918,12 +2889,12 @@
         h("main", { class: "ai-chat-main" }, [
           h("header", { class: "ai-chat-toolbar" }, [
             h("div", { class: "title" }, [h("strong", "AI 聊天"), h("span", "由 AI Foundation 提供模型能力")]),
-            h("select", { value: mode.value, onChange: (event) => { mode.value = event.target.value; } }, [
+            h("select", { "aria-label": "生成模式", value: mode.value, onChange: (event) => { mode.value = event.target.value; } }, [
               h("option", { value: "chat" }, "聊天"),
               h("option", { value: "image" }, "图像"),
             ]),
-            h("select", { value: modelName.value, onChange: (event) => { modelName.value = event.target.value; } },
-              selectableModels.value.map((item) => h("option", { value: item.value }, item.label))
+            h("select", { "aria-label": "使用模型", title: activeModel.value?.name, value: modelName.value, onChange: (event) => { modelName.value = event.target.value; } },
+              selectableModels.value.map((item) => h("option", { value: item.value, disabled: !!item.disabled }, item.label))
             ),
             h("button", {
               class: "context-meter",
@@ -2942,7 +2913,8 @@
           conversationTags.value.length ? h("div", { class: "conversation-tags" }, conversationTags.value.map((tag) =>
             h("button", { type: "button", onClick: () => { sessionQuery.value = tag; } }, `#${tagLabel(tag)}`)
           )) : null,
-          (settings.value.hasUnverifiedData || error.value || Object.keys(syncConflicts.value).length) ? h("div", { class: "ai-chat-notices" }, [
+          (settings.value.hasUnverifiedData || modelWarning.value || error.value || Object.keys(syncConflicts.value).length) ? h("div", { class: "ai-chat-notices" }, [
+            modelWarning.value ? h("div", { class: "ai-chat-error", role: "alert" }, modelWarning.value) : null,
             settings.value.hasUnverifiedData ? h("div", { class: "readonly-note" }, HISTORY_WARNING) : null,
             error.value ? h("div", { class: "ai-chat-error" }, error.value) : null,
             Object.keys(syncConflicts.value).length ? h("div", { class: "ai-chat-conflicts" }, [
@@ -2996,7 +2968,7 @@
               h("span", { class: "hint" }, "Ctrl / Cmd + Enter 发送"),
               loading.value
                 ? h(Button, { type: "secondary", onClick: stopGeneration }, () => `停止生成${currentActiveJobs.value.length > 1 ? `（${currentActiveJobs.value.length}）` : ""}`)
-                : h(Button, { type: "primary", disabled: !input.value.trim() || !!currentSyncConflict.value, onClick: send }, () => "发送"),
+                : h(Button, { type: "primary", disabled: !input.value.trim() || !activeModel.value || !!currentSyncConflict.value, onClick: send }, () => "发送"),
             ]),
           ]),
         ]),

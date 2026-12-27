@@ -26,6 +26,7 @@ class PersonalDataTest {
   private final Account owner = new Account("team", Instant.parse("2026-01-01T00:00:00Z"));
   private final Map<String, ConfigMap> db = new LinkedHashMap<>();
   private String failDeletion;
+  private boolean deferRemoval;
   private String expectedAccount;
 
   @SuppressWarnings("unchecked")
@@ -47,7 +48,8 @@ class PersonalDataTest {
           case "create", "update" -> db.put(key, copy(item));
           case "delete" -> {
             if (key.equals(failDeletion)) return Mono.error(new IllegalStateException("storage failed"));
-            db.remove(key);
+            if (deferRemoval) db.get(key).getMetadata().setDeletionTimestamp(Instant.now());
+            else db.remove(key);
           }
           default -> throw new UnsupportedOperationException(method.getName());
         }
@@ -107,6 +109,51 @@ class PersonalDataTest {
 
   private Map<?, ?> delete() {
     return (Map<?, ?>) ((EntityResponse<?>) endpoint.deleteOwnData(request()).block()).entity();
+  }
+
+  @Test
+  void haloSoftDeletesImmediatelyHideRecordsAndRejectWritesUntilRemoval() {
+    deferRemoval = true;
+    var legacy = put("session-team-chat-old", Map.of("session", "{\"id\":\"chat-old\"}"));
+    verify(legacy);
+    storage.create(owner, "session", "chat-new", Map.of("session", "{\"id\":\"chat-new\"}")).block();
+    storage.create(owner, "store", "", Map.of("settings", "{\"memoryText\":\"old-memory\"}")).block();
+    storage.create(owner, "log", "entry", Map.of("log", "{\"owner\":\"team\"}")).block();
+    put("config", Map.of("basic", "{\"allowUserAuditLogDeletion\":true}"));
+    assertThat(delete().get("success")).isEqualTo(true);
+    assertThat(legacy.getMetadata().getDeletionTimestamp()).isNotNull();
+    assertThat(endpoint.sessionsForExport(owner).block()).isEmpty();
+    var export = export();
+    assertThat(export.get("settings").toString()).doesNotContain("old-memory");
+    assertThat((List<?>) export.get("logs")).isEmpty();
+    assertThat(export.get("partialExport")).isEqualTo(false);
+    assertThat(delete().get("deletedCount")).isEqualTo(0);
+    for (var id : List.of("chat-old", "chat-new")) {
+      assertThat(storage.fetch(owner, "session", id).block()).isNull();
+      assertThatThrownBy(() -> storage.fetchForWrite(owner, "session", id).block())
+        .isInstanceOfSatisfying(ResponseStatusException.class, e -> assertThat(e.getStatusCode().value()).isEqualTo(409));
+    }
+    db.values().removeIf(item -> item.getMetadata().getDeletionTimestamp() != null);
+    assertThat(storage.fetchForWrite(owner, "session", "chat-new").block()).isNull();
+  }
+
+  @Test
+  void pendingRemovalNeverFallsBackToHistoryOrAllowsTombstoneCleanup() {
+    var prior = put("store-team", Map.of("session:chat-old", "{\"id\":\"chat-old\"}"));
+    verify(prior);
+    var current = storage.create(owner, "store", "", Map.of()).block();
+    current.getMetadata().setDeletionTimestamp(Instant.now());
+    assertThat(storage.fetch(owner, "store", "").block()).isNull();
+    assertThat(storage.clearVerifiedSessionCopies(owner, "chat-old").block()).isFalse();
+    db.remove(current.getMetadata().getName());
+    prior.getMetadata().setDeletionTimestamp(Instant.now());
+    assertThat(storage.clearVerifiedSessionCopies(owner, "chat-old").block()).isFalse();
+    assertThat(prior.getData()).containsKey("session:chat-old");
+    for (var kind : List.of("job", "log", "usage", "session", "store")) {
+      var item = put(kind + "-team-removed", Map.of());
+      item.getMetadata().setDeletionTimestamp(Instant.now());
+      assertThat(OwnedConfigMaps.isKind(item, kind)).isFalse();
+    }
   }
 
   @Test

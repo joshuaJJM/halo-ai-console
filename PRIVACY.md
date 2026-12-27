@@ -2,7 +2,7 @@
 
 最后更新：2026-12-27
 
-Halo AI Console 是社区维护的 Halo Console 插件，不是 Halo 官方产品。本说明描述插件 `0.4.1-beta.2` 的实际数据处理方式。Halo 站点管理员负责决定是否启用插件、配置哪些 AI Foundation 模型、授予哪些权限以及设置保存期限。
+Halo AI Console 是社区维护的 Halo Console 插件，不是 Halo 官方产品。本说明描述插件 `0.4.1-beta.3` 的实际数据处理方式。Halo 站点管理员负责决定是否启用插件、配置哪些 AI Foundation 模型、授予哪些权限以及设置保存期限。
 
 ## 上传图片的安全处理
 
@@ -80,7 +80,7 @@ Halo AI Console 是社区维护的 Halo Console 插件，不是 Halo 官方产�
 
 设置页提供“删除我的数据”，对应 `DELETE /me/data`。它会取消当前用户在本实例持有的运行任务，并删除该用户的 `store` 中个人设置、会话/缓存数据、按用户拆分的 `session`、`job` 和 `usage` ConfigMap。审计日志默认保留；只有管理员开启 `allowUserAuditLogDeletion` 后，才会删除该用户的新旧审计日志。Halo 附件不会由该接口删除，必须在 Halo 附件管理中另行删除。接口会返回每类数据的 `steps` 和 `failures`，并通过 `success`/`partialFailure` 标明完整成功或部分失败；部分失败时，已经成功删除的数据不会自动恢复，用户应根据失败明细修复后重试。
 
-删除结果按已确认删除的各类记录计数，包括旧库中的记录。遇到未核验或清理失败的个人库时，插件可能保留删除标记。请核对 `steps[].deletedByResource`、`failures` 和 `auditLogsRetained`。需要人工清理时，请管理员先确认记录归属并备份。不要删除全局 `halo-ai-console-config`。缺少旧扩展索引时无法迁移的旧对象会保留。
+删除结果按 Halo 已受理删除的各类记录计数，包括旧库中的记录。Halo 可能异步完成清理。插件会隐藏已有删除时间戳的记录，若此时写入同一记录返回 409，请稍后重试。遇到未核验或清理失败的个人库时，插件可能保留删除标记。请核对 `steps[].deletedByResource`、`failures` 和 `auditLogsRetained`。需要人工清理时，请管理员先确认记录归属并备份。不要删除全局 `halo-ai-console-config`。缺少旧扩展索引时无法迁移的旧对象会保留。
 
 ## 用户如何导出数据
 
@@ -116,6 +116,8 @@ Halo AI Console 是社区维护的 Halo Console 插件，不是 Halo 官方产�
 聊天权限可以查看本人的调用摘要，不含 IP、浏览器、操作系统和原始 User-Agent。审计权限可以打开本人的审计详情。管理员可以查看全部用户的审计日志。本人数据导出仍包含本人的日志详情。普通用户不能单独删除审计日志。管理员可以打开 `allowUserAuditLogDeletion`，允许用户在执行 `DELETE /me/data` 时删除自己的日志。日志默认保留 90 天，不控制已经导出的副本或第三方模型服务商处的日志。
 
 ## AI Foundation 模型调用
+
+普通角色可通过 AI Foundation 的只读接口查询可用模型和默认模型的名称，包含已设置的语言、生图、嵌入及重排模型名称。插件用语言和生图默认项匹配允许使用的模型。这项权限不授予模型配置写入权。
 
 插件 `0.3.0` 起通过 AI Foundation Java SDK 的 `AiModelService` 调用语言、多模态和图像生成模型，不再调用 AI Foundation Console 的 `test-*` 接口，也不再把用户 Cookie 交给后台任务。模型内容仍会由 AI Foundation 转发给管理员配置的第三方服务商。
 

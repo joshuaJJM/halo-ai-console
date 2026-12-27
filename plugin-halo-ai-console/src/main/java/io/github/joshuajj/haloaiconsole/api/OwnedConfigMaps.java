@@ -45,9 +45,14 @@ final class OwnedConfigMaps {
   }
 
   static boolean isKind(ConfigMap item, String kind) {
-    if (item.getMetadata() == null || item.getMetadata().getName() == null) return false;
+    if (item.getMetadata() == null || item.getMetadata().getName() == null || deleting(item)) return false;
     var key = item.getMetadata().getName();
     return key.startsWith(CURRENT + kind + "-") || key.startsWith(LEGACY + kind + "-");
+  }
+
+  // Halo acknowledges a delete before its garbage collector removes the ConfigMap.
+  private static boolean deleting(ConfigMap item) {
+    return item.getMetadata().getDeletionTimestamp() != null;
   }
 
   private String key(Account account, String kind, String id) {
@@ -78,7 +83,7 @@ final class OwnedConfigMaps {
   private enum Match { OWN, OTHER, UNKNOWN }
 
   boolean owns(Account account, String kind, ConfigMap item) {
-    return match(account, kind, item, null) == Match.OWN;
+    return !deleting(item) && match(account, kind, item, null) == Match.OWN;
   }
 
   // Older markers contained only the version and time. Resolve the suffix only after
@@ -174,16 +179,29 @@ final class OwnedConfigMaps {
     var primary = key(account, kind, id);
     var suffix = STORE.equals(kind) ? "" : "-" + id;
     return Mono.defer(() -> client.fetch(ConfigMap.class, primary))
-      .flatMap(item -> match(account, kind, item, id) == Match.OWN
+      .flatMap(item -> deleting(item) || match(account, kind, item, id) == Match.OWN
         ? Mono.just(item) : Mono.error(conflict()))
       .switchIfEmpty(Flux.fromIterable(historicBases(account, kind)).distinct()
         .concatMap(base -> client.fetch(ConfigMap.class, base + suffix))
         .handle((item, sink) -> {
+          if (deleting(item)) {
+            if (writing) sink.error(deletionInProgress());
+            return;
+          }
           var match = match(account, kind, item, id);
           if (match == Match.OWN) sink.next(item);
           else if (match == Match.UNKNOWN && (writing || USAGE.equals(kind))) sink.error(conflict());
         }).cast(ConfigMap.class).take(2).collectList()
-        .flatMap(items -> items.size() > 1 ? Mono.error(conflict()) : Mono.justOrEmpty(items.stream().findFirst())));
+        .flatMap(items -> items.size() > 1 ? Mono.error(conflict()) : Mono.justOrEmpty(items.stream().findFirst())))
+      // Filter here so a pending primary deletion cannot reactivate a historic fallback.
+      .flatMap(item -> {
+        if (!deleting(item)) return Mono.just(item);
+        return writing ? Mono.error(deletionInProgress()) : Mono.empty();
+      });
+  }
+
+  private ResponseStatusException deletionInProgress() {
+    return new ResponseStatusException(HttpStatus.CONFLICT, "该记录正在删除，暂时无法写入，请稍后重试。");
   }
 
   private ResponseStatusException conflict() {
@@ -223,6 +241,7 @@ final class OwnedConfigMaps {
     var stores = Flux.concat(Mono.just(key(account, STORE, "")), Flux.fromIterable(historicBases(account, STORE)));
     return stores.distinct().concatMap(name -> client.fetch(ConfigMap.class, name))
       .concatMap(store -> {
+        if (deleting(store)) return Mono.just(false);
         var ownership = match(account, STORE, store, null);
         if (ownership == Match.UNKNOWN) return Mono.just(false);
         if (ownership == Match.OTHER) return Mono.just(true);

@@ -11,7 +11,7 @@ metadata:
       ["plugin:halo-ai-console:view","plugin:halo-ai-console:manage-own"]
 rules:
   - apiGroups: ["console.api.aifoundation.halo.run"]
-    resources: ["model-options"]
+    resources: ["model-options", "default-model-slots"]
     verbs: ["list"]
   - apiGroups: ["console.api.halo-ai-console.halo.run"]
     resources: ["sessions-with-messages", "call-logs", "settings"]

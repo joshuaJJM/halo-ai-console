@@ -1,9 +1,11 @@
+import java.security.MessageDigest
+
 plugins {
     id 'java'
 }
 
 group = 'io.github.joshuajj'
-version = '0.4.1-beta.2'
+version = '0.4.1-beta.3'
 
 repositories {
     mavenCentral()
@@ -141,4 +143,49 @@ tasks.named('jar') {
 tasks.withType(AbstractArchiveTask).configureEach {
     preserveFileTimestamps = false
     reproducibleFileOrder = true
+}
+
+// Keep the upload instructions, packaged metadata and checksum tied to the same JAR.
+def pluginJar = tasks.named('jar', Jar).flatMap { it.archiveFile }
+def pluginVersion = project.version.toString()
+def packageCheck = tasks.register('verifyPluginPackage') {
+    group = 'verification'
+    description = 'Verifies the plugin JAR and installation docs, then writes a SHA-256 sidecar.'
+    def instructions = files('README.md', 'MARKETPLACE.md', 'plugin-halo-ai-console/README.md')
+    inputs.files(instructions)
+    inputs.file(pluginJar)
+    def checksum = layout.buildDirectory.file("libs/halo-ai-console-${pluginVersion}.jar.sha256")
+    outputs.file(checksum)
+    doLast {
+        def artifact = pluginJar.get().asFile
+        if (artifact.name != "halo-ai-console-${pluginVersion}.jar") {
+            throw new GradleException("Unexpected plugin filename: ${artifact.name}")
+        }
+        instructions.each { file ->
+            def text = file.getText('UTF-8')
+            if (!text.contains(artifact.name) ||
+                (text =~ /halo-ai-console-[0-9][\w.-]*\.jar/).findAll().any { it != artifact.name }) {
+                throw new GradleException("Check installation filenames in ${file.name}")
+            }
+        }
+        new java.util.jar.JarFile(artifact).withCloseable { archive ->
+            ['plugin.yaml', 'ui/main.js', 'icon.svg', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
+             'licenses/DOMPURIFY-LICENSE.txt', 'assets/dompurify.min.js', 'extensions/roleTemplates.yaml',
+             'README.md', 'PRIVACY.md', 'META-INF/plugin-components.idx'].each { name ->
+                def entry = archive.getEntry(name)
+                if (entry == null || entry.size <= 0) throw new GradleException("Missing or empty: ${name}")
+                if (name in ['plugin.yaml', 'README.md', 'PRIVACY.md']) {
+                    def content = archive.getInputStream(entry).withCloseable { it.getText('UTF-8') }
+                    def marker = name == 'plugin.yaml' ? "  version: \"${pluginVersion}\"" : "`${pluginVersion}`"
+                    if (!content.contains(marker)) throw new GradleException("Stale packaged version in ${name}")
+                }
+            }
+        }
+        def digest = MessageDigest.getInstance('SHA-256').digest(artifact.bytes).encodeHex()
+        checksum.get().asFile.setText("${digest}  ${artifact.name}\n", 'US-ASCII')
+    }
+}
+
+tasks.named('build') {
+    dependsOn packageCheck
 }

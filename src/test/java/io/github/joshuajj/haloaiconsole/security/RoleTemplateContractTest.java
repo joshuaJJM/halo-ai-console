@@ -27,6 +27,10 @@ class RoleTemplateContractTest {
     assertThat(verbsFor(role, "sessions/snapshot")).containsExactly("update");
     assertThat(verbsFor(role, "jobs/cancel")).containsExactly("create");
     assertThat(verbsFor(role, "me")).containsExactlyInAnyOrder("get", "delete");
+    assertThat(resourcesFor(role, "console.api.aifoundation.halo.run"))
+      .containsExactlyInAnyOrder("model-options", "default-model-slots");
+    assertThat(verbsFor(role, "default-model-slots")).containsExactly("list");
+    assertThat(verbsFor(role, "model-options")).containsExactly("list");
 
     var nonResourceUrls = nonResourceUrls(role);
     assertThat(nonResourceUrls).containsExactlyInAnyOrder(

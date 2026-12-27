@@ -5,7 +5,7 @@ const { join } = require("node:path");
 const vm = require("node:vm");
 
 const entry = ["src/owner-cache.cjs", "src/account-client.cjs", "src/personal-data.cjs", "src/session-target.cjs", "src/session-version.cjs",
-  "src/job-status.cjs", "main.js"].map((name) => readFileSync(join(__dirname, "..", name), "utf8")).join("\n");
+  "src/job-status.cjs", "src/model-selection.cjs", "main.js"].map((name) => readFileSync(join(__dirname, "..", name), "utf8")).join("\n");
 const idle = () => new Promise((resolve) => setImmediate(resolve));
 const key = (id, name) => `halo-ai-console-v2:key-${id}:${name}`;
 
@@ -60,6 +60,7 @@ function consoleHost({ blockedStorage = false } = {}) {
       id: "shared-id", title: owner + "-title", messages: [], createdAt: 1, updatedAt: 5, _version: 1,
     }] };
     if (name === "GET model-options?enabled=true") return { data: [{ name: "test", modelType: "language" }] };
+    if (name === "GET default-model-slots") return { data: { languageModelName: "test" } };
     if (name === "PUT settings" || name === "PUT sessions/shared-id/snapshot") return { data: body };
     if (name === "GET jobs/recoverable" || name === "GET call-logs") return { data: [] };
     throw new Error("Unhandled " + name);
@@ -72,7 +73,7 @@ function consoleHost({ blockedStorage = false } = {}) {
   };
   const context = {
     Vue, HaloUiShared: { definePlugin: (plugin) => plugin }, HaloApiClient: { axiosInstance },
-    DOMPurify: { sanitize() {} }, Blob,
+    DOMPurify: { sanitize() {} }, Blob, AbortController,
     URL: { createObjectURL: (blob) => blob, revokeObjectURL() {} },
     document: {
       addEventListener() {}, removeEventListener() {},
@@ -139,6 +140,110 @@ function consoleHost({ blockedStorage = false } = {}) {
   };
   return host;
 }
+
+function modelHost({ policy = {}, withImage = false } = {}) {
+  const host = consoleHost();
+  host.handlers["GET settings"] = () => ({ modelPolicy: policy });
+  host.handlers["GET model-options?enabled=true"] = () => [
+    { name: "plain-name", modelId: "plain", modelType: "language", enabled: true, available: true },
+    { name: "vision-name", modelId: "vision", modelType: "language", enabled: true, available: true,
+      features: ["streaming", "vision"], capabilities: { language: { imageInput: true } } },
+    { name: "image-first", modelType: "image-generation" },
+    { name: "image-second", modelType: "image-generation" },
+  ];
+  host.handlers["GET default-model-slots"] = () => ({
+    languageModelName: "vision-name", imageGenerationModelName: "image-second",
+  });
+  if (withImage) host.handlers["GET sessions-with-messages"] = () => [{
+    id: "shared-id", title: "图文", createdAt: 1, updatedAt: 2, _version: 1,
+    messages: [{ id: "pic", role: "user", content: "previous",
+      files: [{ name: "sample.png", mediaType: "image/png", attachmentName: "sample" }] }],
+  }];
+  host.handlers["POST jobs/chat"] = host.handlers["POST jobs/image"] = () => ({ id: "job" });
+  host.handlers["GET jobs/job"] = () => ({ id: "job", status: "success", content: "response" });
+  return host;
+}
+
+function selectModel(chat, name) {
+  chat.find((node) => node.props["aria-label"] === "使用模型").onChange({ target: { value: name } });
+}
+
+for (const [prompt, expected, endpoint] of [["hello", "vision-name", "chat"], ["/image test", "image-second", "image"]]) {
+  test("the displayed " + endpoint + " default follows its slot and uses the metadata name in the Job", async () => {
+    const host = modelHost();
+    const chat = await host.mount("HaloAiConsole");
+    chat.memory().onInput({ target: { value: prompt } });
+    assert.ok(chat.text().includes("默认（" + expected + "）"));
+    await chat.button("发送").onClick();
+    assert.equal(host.requests.find((r) => r.name === "POST jobs/" + endpoint).body.model, expected);
+  });
+}
+
+test("explicit choice overrides custom plugin defaults, which override Foundation slots", async () => {
+  const host = modelHost({ policy: { defaultLanguageModelMode: "custom", defaultLanguageModel: "plain-name" } });
+  const chat = await host.mount("HaloAiConsole");
+  assert.match(chat.text(), /默认（plain-name）/);
+  selectModel(chat, "vision-name");
+  await chat.button("刷新模型").onClick();
+  chat.memory().onInput({ target: { value: "hello" } });
+  await chat.button("发送").onClick();
+  assert.equal(host.requests.find((r) => r.name === "POST jobs/chat").body.model, "vision-name");
+});
+
+test("slot lookup failure requires manual choice, preserves input and never posts to the first model", async () => {
+  const host = modelHost();
+  host.handlers["GET default-model-slots"] = () => { throw { response: { status: 403 } }; };
+  const chat = await host.mount("HaloAiConsole");
+  chat.memory().onInput({ target: { value: "typed" } });
+  assert.match(chat.text(), /无法读取 AI Foundation 默认模型.*手动选择/);
+  assert.ok(chat.button("发送").disabled);
+  await chat.button("发送").onClick();
+  assert.equal(chat.memory().value, "typed");
+  assert.ok(!host.requests.some((r) => r.name.startsWith("POST ")));
+  selectModel(chat, "plain-name");
+  assert.doesNotMatch(chat.text(), /无法读取 AI Foundation 默认模型/);
+  await chat.button("发送").onClick();
+  assert.equal(host.requests.find((r) => r.name === "POST jobs/chat").body.model, "plain-name");
+});
+
+test("a plain language slot cannot handle prior image context without an explicit or custom vision model", async () => {
+  const host = modelHost({ withImage: true });
+  host.handlers["GET default-model-slots"] = () => ({ languageModelName: "plain-name" });
+  const chat = await host.mount("HaloAiConsole");
+  chat.memory().onInput({ target: { value: "next" } });
+  assert.match(chat.text(), /手动选择支持图片输入的语言模型/);
+  assert.ok(chat.button("发送").disabled);
+  selectModel(chat, "vision-name");
+  await chat.button("发送").onClick();
+  assert.equal(host.requests.find((r) => r.name === "POST jobs/chat").body.model, "vision-name");
+});
+
+test("an unavailable or forbidden slot cannot silently select a different model", async () => {
+  const host = modelHost({ policy: { allowedModels: ["plain-name", "disabled"] } });
+  const options = host.handlers["GET model-options?enabled=true"];
+  host.handlers["GET model-options?enabled=true"] = () => [...options(), { name: "disabled", modelType: "language", available: false }];
+  const chat = await host.mount("HaloAiConsole");
+  chat.memory().onInput({ target: { value: "typed" } });
+  assert.ok(chat.button("发送").disabled);
+  assert.doesNotMatch(chat.text(), /vision-name|disabled/);
+  selectModel(chat, "disabled");
+  await chat.button("发送").onClick();
+  assert.ok(!host.requests.some((r) => r.name.startsWith("POST ")));
+});
+
+test("legacy default markers are used only if unambiguous and no slot is configured", async () => {
+  const host = modelHost();
+  const options = host.handlers["GET model-options?enabled=true"];
+  host.handlers["GET model-options?enabled=true"] = () => options().map((item) => ({ ...item, default: item.name === "plain-name" }));
+  const chat = await host.mount("HaloAiConsole");
+  assert.match(chat.text(), /默认（vision-name）/);
+  host.handlers["GET default-model-slots"] = () => ({});
+  await chat.button("刷新模型").onClick();
+  assert.match(chat.text(), /默认（plain-name）/);
+  host.handlers["GET model-options?enabled=true"] = () => options().map((item) => ({ ...item, isDefault: true }));
+  await chat.button("刷新模型").onClick();
+  assert.match(chat.text(), /默认（不可用）/);
+});
 
 function longConversation(host) {
   const messages = Array.from({ length: 28 }, (_, i) => ({

@@ -10,8 +10,8 @@ This project is not an official Halo project and does not use the official Halo 
 
 - Requires AI Foundation `>= 1.0.1`. The plugin descriptor declares this dependency directly, and a startup compatibility verifier independently enforces the same minimum before the plugin can start.
 - Adds a `Halo AI` console route and a settings / call-log route.
-- Uses the AI Foundation Java SDK for chat, multimodal input, summaries, and image generation. The Console API is used only to discover enabled model options.
-- `Default` model selection means the default model of the requested capability: language / multimodal for chat, image generation for `/image` or image mode.
+- Uses the AI Foundation Java SDK for chat, multimodal input, summaries, and image generation. The Console API provides read-only discovery of enabled models and default model names.
+- Model selection respects explicit choices, plugin defaults and AI Foundation defaults, in that order. AI Foundation 1.0.1 has a shared language slot for chat and image input. A photo requires a model that accepts images. If no usable default can be verified, select an enabled, permitted model manually.
 - Administrators can configure global model policy in the Halo plugin settings: keep capability defaults, specify model names, and restrict the list of models users may select. The backend also rejects chat/image jobs that use a model outside the allow-list.
 - Chat and image jobs are now pushed back to the browser through the plugin job SSE endpoint, with throttled running-state persistence to avoid excessive Kubernetes API writes during long streaming replies.
 - Editing a user message supports saving only or saving and regenerating the following assistant response.
@@ -54,6 +54,7 @@ The plugin installs these role templates:
 ## APIs Used
 
 - AI Foundation model discovery: `/apis/console.api.aifoundation.halo.run/v1alpha1/model-options?enabled=true`
+- AI Foundation default model names (read-only): `GET /apis/console.api.aifoundation.halo.run/v1alpha1/default-model-slots`
 - Model invocation: AI Foundation Java SDK through `ExtensionGetter`, `AiModelService`, `LanguageModel`, and `ImageGenerationModel`; no Console `test-*` endpoint is used.
 - Plugin text-generation bridge for titles and summaries: `/apis/console.api.halo-ai-console.halo.run/v1alpha1/models/{model}/generate-text`
 - Plugin attachment upload proxy: `/apis/console.api.halo-ai-console.halo.run/v1alpha1/attachments/upload`
@@ -77,17 +78,17 @@ The plugin installs these role templates:
 
 ## Build Artifact
 
-Current plugin version: `0.4.1-beta.2`.
+Current plugin version: `0.4.1-beta.3`.
 
-Next packaged jar: `halo-ai-console-0.4.1-beta.2.jar`.
+Next packaged jar: `halo-ai-console-0.4.1-beta.3.jar`.
 
 Historical packaged jars are committed under the repository `dist/` directory for quick download and regression comparison.
 
 ## 中文说明
 
-Halo AI Console 是社区维护的 Halo Console 插件，不是 Halo 官方插件。它通过 AI Foundation 发现模型并执行聊天、图像生成和多模态任务。用户选择“默认”时，使用的是 AI Foundation 中对应能力的默认模型：普通聊天使用语言模型，带图片输入时使用多模态模型，`/image` 或图像模式使用图像生成模型。
+Halo AI Console 是社区维护的 Halo Console 插件。用户选择“默认”时优先使用插件管理员指定的模型，未指定时读取 AI Foundation 的语言或图像生成默认配置。AI Foundation 1.0.1 没有单独的多模态默认项，带图输入需要支持图片的语言模型。无法确认可用默认项时请手动选择模型。
 
-升级到 `0.4.1-beta.2` 前请备份数据库并完成个人导出，重载插件后刷新所有旧页面。会话快照仍要求 `_baseVersion`。新数据使用独立 v2 键，旧数据需按[隐私说明](../PRIVACY.md#旧数据核验与回滚)核验。普通用户调用摘要使用 `GET /call-logs`，审计详情和全站日志需要相应角色。该 alpha 版本仅用于测试，不能替换已发布制品。
+升级到 `0.4.1-beta.3` 前请备份数据库并完成个人导出，重载插件后刷新所有旧页面。会话快照仍要求 `_baseVersion`。新数据使用独立 v2 键，旧数据需按[隐私说明](../PRIVACY.md#旧数据核验与回滚)核验。普通用户调用摘要使用 `GET /call-logs`，审计详情和全站日志需要相应角色。该预发布版本仅用于测试，不能替换已发布制品。
 
 插件本身免费。使用模型可能产生由 AI Foundation 中配置的第三方服务商收取的 API 费用，费用由 Halo 站点管理员承担。停用相关模型、删除 API 配置或禁用插件即可停止新的调用。
 

@@ -54,6 +54,14 @@ public class HaloPermissions {
     }
     if (count != 27) throw new AssertionError("Review the endpoint inventory before changing count: " + count);
     check(request("GET", "/apis/console.api.aifoundation.halo.run/v1alpha1/model-options"), own, true);
+    var slots = "/apis/console.api.aifoundation.halo.run/v1alpha1/default-model-slots";
+    for (var role : List.of(own, audit, admin)) {
+      check(request("GET", slots), role, true);
+      for (var method : List.of("POST", "PUT", "PATCH", "DELETE")) {
+        check(request(method, slots), role, false);
+      }
+    }
+    check(request("GET", slots), List.of(), false);
     check(request("POST", "/apis/api.storage.halo.run/v1alpha1/attachments/upload"), own, false);
     System.out.println("PASS: " + count + " plugin routes, model discovery and native upload restriction");
   }
