@@ -11,6 +11,41 @@ import org.junit.jupiter.api.Test;
 
 class JobEventRegistryTest {
   @Test
+  void remoteTerminalStateEndsTheStreamEvenWithoutLocalEvents() {
+    var registry = new JobEventRegistry(java.time.Duration.ofMillis(10));
+    var reads = new java.util.concurrent.atomic.AtomicInteger();
+    var events = registry.reconnectingStream("owner/id", Map.of("status", "running"),
+      () -> Mono.just(Map.of("status", reads.incrementAndGet() == 1 ? "running" : "success")))
+      .collectList().block(java.time.Duration.ofSeconds(2));
+    assertThat(events).extracting(item -> item.get("status")).containsExactly("running", "success");
+    assertThat(registry.activeSinkCount()).isZero();
+  }
+
+  @Test
+  void disconnectingOneTabKeepsOtherListenersAndDisposalStopsRefresh() {
+    var registry = new JobEventRegistry();
+    var stream = registry.reconnectingStream("owner/id", Map.of("status", "running"),
+      () -> Mono.just(Map.of("status", "running")));
+    var tab = stream.subscribe();
+    var other = stream.collectList().toFuture();
+    tab.dispose();
+    assertThat(registry.activeSinkCount()).isOne();
+    registry.completeAll();
+    assertThat(other).isCompleted();
+    assertThat(registry.activeSinkCount()).isZero();
+    assertThat(stream.collectList().block()).isEmpty();
+  }
+
+  @Test
+  void lastDisconnectedTabReleasesItsSink() {
+    var registry = new JobEventRegistry();
+    var tab = registry.reconnectingStream("owner/id", Map.of("status", "running"),
+      () -> Mono.just(Map.of("status", "running"))).subscribe();
+    tab.dispose();
+    assertThat(registry.activeSinkCount()).isZero();
+  }
+
+  @Test
   void successCompletesAndRemovesTheSseSink() {
     var registry = new JobEventRegistry();
     var received = new CopyOnWriteArrayList<Map<String, Object>>();

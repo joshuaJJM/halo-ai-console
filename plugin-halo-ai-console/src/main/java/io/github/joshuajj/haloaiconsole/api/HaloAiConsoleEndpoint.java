@@ -8,15 +8,10 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.io.IOException;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URI;
-import java.net.URL;
+import io.github.joshuajj.haloaiconsole.security.GeneratedImageDownload;
 import java.security.Principal;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -101,14 +96,17 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   private static final int MAX_TAGS_PER_SESSION = 20;
   // Kept below the JSON request envelope and ConfigMap payload budget.
   private static final int MAX_DATA_URL_LENGTH = 700_000;
-  private static final int MAX_JSON_REQUEST_BYTES = 1_000_000;
+  private static final int MAX_JSON_REQUEST_BYTES = 1024 * 1024;
   private static final int MAX_EXPORT_LOGS = 10_000;
   private static final int MAX_EXPORT_JOBS = 10_000;
   private static final int MAX_IMAGE_RESULTS_PER_REQUEST = 4;
   private static final int MAX_IMAGE_DIMENSION = 2_048;
   private static final long MAX_IMAGE_PIXELS = 4_194_304L;
   private static final long HARD_MAX_IMAGE_BYTES = 10L * 1024L * 1024L;
-  private static final Duration GENERATED_IMAGE_DOWNLOAD_TIMEOUT = Duration.ofSeconds(20);
+  private static final Duration IMAGE_JOB_TIMEOUT = Duration.ofMinutes(4);
+  private static final Duration CHAT_JOB_TIMEOUT = Duration.ofMinutes(5);
+  private static final Duration JOB_ERROR_WRITE_TIMEOUT = Duration.ofSeconds(10);
+  private static final Duration IMAGE_ROLLBACK_TIMEOUT = Duration.ofSeconds(5);
   private static final Semaphore IMAGE_UPLOAD_PERMITS = new Semaphore(2, true);
   private static final Set<String> ROLES = Set.of("user", "assistant");
   private static final Set<String> AUXILIARY_OPERATIONS = Set.of(
@@ -126,7 +124,6 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   private static final long INSTANCE_HEARTBEAT_TTL_MS = 35_000L;
   // Keep a small deletion marker long enough to reject delayed browser writes.
   private static final long SESSION_TOMBSTONE_RETENTION_MS = Duration.ofDays(30).toMillis();
-  private static final String SESSION_KEY_PREFIX = "session:";
   private static final String LOG_KEY_PREFIX = "log:";
   private static final String IMAGE_KEY_PREFIX = "image:";
   private static final String JOB_KEY_PREFIX = "job:";
@@ -139,10 +136,12 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   private final AiFoundationModelInvoker modelInvoker;
   private final AttachmentService attachmentService;
   private final ObjectMapper objectMapper = new ObjectMapper();
+  private final DailyUsage usage = new DailyUsage(objectMapper);
   private final String instanceId = safeName("instance", UUID.randomUUID().toString());
   private record Execution(UsageReservation reservation, Map<String, Object> state, Disposable.Swap handle) {}
   private final Map<String, Execution> runningJobs = new ConcurrentHashMap<>();
-  private final Map<Account, UserUsageState> usageStates = new ConcurrentHashMap<>();
+  private final Set<java.util.concurrent.CompletableFuture<Void>> cleanups = ConcurrentHashMap.newKeySet();
+  private final reactor.core.publisher.Sinks.Empty<Void> stopped = reactor.core.publisher.Sinks.empty();
   final JobEventRegistry jobEvents = new JobEventRegistry();
   private final List<Disposable> lifecycleDisposables = new CopyOnWriteArrayList<>();
   private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
@@ -165,7 +164,10 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     this.attachmentService = attachmentService;
     if (!schedule) return;
     lifecycleDisposables.add(Flux.interval(Duration.ZERO, Duration.ofSeconds(10))
-      .flatMap(tick -> heartbeatInstance().onErrorResume(error -> Mono.empty()))
+      .concatMap(tick -> heartbeatInstance().onErrorResume(error -> {
+        log.warn("Cannot update AI Console heartbeat ({})", error.getClass().getSimpleName());
+        return Mono.empty();
+      }), 1)
       .subscribe());
     lifecycleDisposables.add(Flux.interval(Duration.ofSeconds(15), Duration.ofMinutes(1))
       .onBackpressureDrop()
@@ -175,7 +177,10 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       }), 1)
       .subscribe());
     lifecycleDisposables.add(Flux.interval(Duration.ofMinutes(5), Duration.ofHours(6))
-      .flatMap(tick -> cleanupExpiredRecords().onErrorResume(error -> Mono.empty()))
+      .concatMap(tick -> cleanupExpiredRecords().onErrorResume(error -> {
+        log.warn("AI Console retention cleanup failed ({})", error.getClass().getSimpleName());
+        return Mono.empty();
+      }), 1)
       .subscribe());
   }
 
@@ -184,6 +189,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     if (!shuttingDown.compareAndSet(false, true)) {
       return;
     }
+    stopped.tryEmitEmpty();
     lifecycleDisposables.forEach(Disposable::dispose);
     lifecycleDisposables.clear();
     var shutdownWrites = new ArrayList<Mono<Void>>();
@@ -201,6 +207,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         updateJobAndSession(reservation.owner, reservation.jobId, state, "interrupted", "插件已停用或卸载，任务已中断。"),
         Mono.defer(() -> releaseUsageReservation(reservation))).then());
     }
+    shutdownWrites.add(Mono.defer(() -> Flux.fromIterable(List.copyOf(cleanups))
+      .flatMapDelayError(task -> Mono.fromFuture(task), 8, 1).then()));
     if (!shutdownWrites.isEmpty()) {
       try {
         Flux.<Void>concatDelayError(Flux.fromIterable(shutdownWrites))
@@ -212,17 +220,16 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       }
     }
     jobEvents.completeAll();
-    usageStates.clear();
+    cleanups.forEach(task -> task.cancel(true));
   }
 
-  private static final class UserUsageState {
-    private final Deque<Long> requestTimes = new ArrayDeque<>();
-    private String day = "";
-    private int running;
-    private int reservedTokens;
-  }
-
-  private record PersistedGeneratedImage(Attachment attachment, String permalink) {
+  private void trackCleanup(Mono<Void> cleanup) {
+    var task = cleanup.timeout(Duration.ofSeconds(6)).toFuture();
+    cleanups.add(task);
+    task.whenComplete((ignored, error) -> {
+      cleanups.remove(task);
+      if (error != null) log.warn("AI Console cleanup incomplete ({})", error.getClass().getSimpleName());
+    });
   }
 
   static final class UsageReservation {
@@ -231,6 +238,13 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     private final int promptTokens;
     private final int reservedTokens;
     private final String jobId;
+    private boolean claimed;
+
+    synchronized void handoff(Consumer<UsageReservation> start) {
+      if (claimed) throw new IllegalStateException("创建已取消。");
+      start.accept(this);
+      claimed = true;
+    }
 
     UsageReservation(Account owner, String day, int promptTokens, Integer reservedTokens, String jobId) {
       this.owner = owner;
@@ -352,7 +366,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       });
   }
 
-  private Mono<ServerResponse> deleteSession(ServerRequest request) {
+  Mono<ServerResponse> deleteSession(ServerRequest request) {
     var name = safeName("chat", request.pathVariable("name"));
     return owner(request)
       .flatMap(owner -> deleteSessionStore(owner, name)
@@ -366,8 +380,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     return owner(request).flatMap(owner -> Mono.zip(
         sessionsForExport(owner),
         settingsFor(owner),
-        logFluxFor(owner).take(MAX_EXPORT_LOGS).collectList(),
-        jobRecordsForOwner(owner).take(MAX_EXPORT_JOBS).map(record -> record.job).collectList(),
+        logFluxFor(owner).take(MAX_EXPORT_LOGS + 1L).collectList(),
+        jobRecordsForOwner(owner).take(MAX_EXPORT_JOBS + 1L).map(record -> record.job).collectList(),
         storage.unverified(owner).collectList()
       )
       .map(tuple -> {
@@ -377,10 +391,18 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         result.put("owner", owner.name());
         result.put("sessions", tuple.getT1());
         result.put("settings", tuple.getT2());
-        result.put("logs", tuple.getT3());
-        result.put("jobs", tuple.getT4());
+        var logs = tuple.getT3();
+        var jobs = tuple.getT4();
+        var logsTruncated = logs.size() > MAX_EXPORT_LOGS;
+        var jobsTruncated = jobs.size() > MAX_EXPORT_JOBS;
+        result.put("logs", logs.subList(0, Math.min(logs.size(), MAX_EXPORT_LOGS)));
+        result.put("jobs", jobs.subList(0, Math.min(jobs.size(), MAX_EXPORT_JOBS)));
+        result.put("logsLimit", MAX_EXPORT_LOGS);
+        result.put("jobsLimit", MAX_EXPORT_JOBS);
+        result.put("logsTruncated", logsTruncated);
+        result.put("jobsTruncated", jobsTruncated);
         result.put("unverifiedResources", tuple.getT5());
-        result.put("partialExport", !tuple.getT5().isEmpty());
+        result.put("partialExport", logsTruncated || jobsTruncated || !tuple.getT5().isEmpty());
         result.put("attachments", attachmentReferences(tuple.getT1()));
         return result;
       })
@@ -405,16 +427,19 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     return Mono.zip(owner(request), globalSettings()).flatMap(tuple -> {
       var owner = tuple.getT1();
       var deleteAuditLogs = Boolean.TRUE.equals(booleanValue(tuple.getT2().get("allowUserAuditLogDeletion")));
+      var totals = new LinkedHashMap<String, Integer>();
       return cancelOwnerJobs(owner)
         .then(Flux.concat(
-          deletionStep("sessions", deleteOwnedConfigMaps(owner, SESSION)),
-          deletionStep("jobs", deleteOwnedConfigMaps(owner, JOB)),
-          deletionStep("usage", deleteOwnedConfigMaps(owner, USAGE)),
-          deletionStep("auditLogs", deleteOwnedLogMaps(owner, deleteAuditLogs)),
-          deletionStep("personalStore", clearOwnStore(owner, deleteAuditLogs)),
-          deletionStep("unverified", storage.unverified(owner)
+          deletionStep("personalStore", totals, clearOwnStore(owner, deleteAuditLogs)),
+          deletionStep("sessions", totals, deleteOwnedConfigMaps(owner, SESSION)
+            .map(item -> Map.of(isSessionTombstoned(item.getData()) ? "tombstones" : "sessions", 1))),
+          deletionStep("jobs", totals, deleteOwnedConfigMaps(owner, JOB).map(item -> Map.of("jobs", 1))),
+          deletionStep("usage", totals, deleteOwnedConfigMaps(owner, USAGE).map(item -> Map.of("usage", 1))),
+          deletionStep("auditLogs", totals, deleteAuditLogs
+            ? deleteOwnedConfigMaps(owner, LOG).map(item -> Map.of("auditLogs", 1)) : Flux.empty()),
+          deletionStep("unverified", totals, storage.unverified(owner)
             .filter(kind -> deleteAuditLogs || !LOG.equals(kind))
-            .collectList().flatMap(kinds -> kinds.isEmpty() ? Mono.just(0)
+            .collectList().flatMapMany(kinds -> kinds.isEmpty() ? Flux.empty()
               : Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
                 "部分历史记录无法确认归属，已保留并跳过。请联系管理员核验：" + String.join(", ", kinds)))))
         ).collectList())
@@ -422,18 +447,20 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           var failures = steps.stream()
             .filter(step -> !Boolean.TRUE.equals(step.get("success")))
             .collect(Collectors.toList());
-          var deleted = steps.stream()
-            .mapToInt(step -> intValue(step.get("deleted")) == null ? 0 : intValue(step.get("deleted")))
-            .sum();
+          var deleted = totals.values().stream().mapToInt(Integer::intValue).sum();
           var result = new LinkedHashMap<String, Object>();
           result.put("success", failures.isEmpty());
-          result.put("partialFailure", !failures.isEmpty() && failures.size() < steps.size());
-          result.put("sessionsDeleted", deletedCount(steps, "sessions"));
-          result.put("jobsDeleted", deletedCount(steps, "jobs"));
-          result.put("usageRecordsDeleted", deletedCount(steps, "usage"));
-          result.put("auditLogsDeleted", deletedCount(steps, "auditLogs") + deletedCount(steps, "personalStore"));
+          result.put("partialFailure", !failures.isEmpty() && (deleted > 0 || failures.size() < steps.size()));
+          result.put("sessionsDeleted", totals.getOrDefault("sessions", 0));
+          result.put("tombstonesDeleted", totals.getOrDefault("tombstones", 0));
+          result.put("jobsDeleted", totals.getOrDefault("jobs", 0));
+          result.put("usageRecordsDeleted", totals.getOrDefault("usage", 0));
+          result.put("auditLogsDeleted", totals.getOrDefault("auditLogs", 0));
+          result.put("imageCachesDeleted", totals.getOrDefault("imageCaches", 0));
+          result.put("settingsDeleted", totals.getOrDefault("settings", 0));
           result.put("auditLogsRetained", !deleteAuditLogs);
           result.put("attachmentsDeleted", 0);
+          result.put("attachmentsRetained", true);
           result.put("deletedCount", deleted);
           result.put("steps", steps);
           result.put("failures", failures);
@@ -480,10 +507,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       .flatMap(configMap -> Flux.fromIterable(configMap.getData() == null ? List.<Map.Entry<String, String>>of() : configMap.getData().entrySet())
         .filter(entry -> entry.getKey().startsWith(LOG_KEY_PREFIX))
         .map(entry -> readMapValue(entry.getValue())));
-    return requireAdminPermission(request).thenMany(logs.concatWith(legacyLogs))
-      .sort((left, right) -> Long.compare(nullToZero(longValue(right.get("time"))), nullToZero(longValue(left.get("time")))))
-      .take(300)
-      .collectList()
+    return newest(requireAdminPermission(request).then(owner(request)).thenMany(logs.concatWith(legacyLogs)),
+      300, item -> nullToZero(longValue(item.get("time"))))
       .flatMap(items -> ServerResponse.ok().bodyValue(items));
   }
 
@@ -492,11 +517,11 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       "调用日志仅由服务器在模型任务完成后写入，不能由浏览器创建。"));
   }
 
-  private Mono<ServerResponse> getImageCache(ServerRequest request) {
+  Mono<ServerResponse> getImageCache(ServerRequest request) {
     var name = safeName("img", request.pathVariable("name"));
     return owner(request).flatMap(owner -> fetchStore(owner)
-      .map(store -> store.getData().get(IMAGE_KEY_PREFIX + name))
-      .filter(value -> value != null && !value.isBlank())
+      .mapNotNull(store -> store.getData().get(IMAGE_KEY_PREFIX + name))
+      .filter(value -> !value.isBlank())
       .map(this::readMapValue)
       .flatMap(saved -> ServerResponse.ok().bodyValue(saved))
       .switchIfEmpty(ServerResponse.notFound().build()));
@@ -525,7 +550,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   }
 
   private Mono<ServerResponse> getGlobalSettings(ServerRequest request) {
-    return requireAdminPermission(request)
+    return requireAdminPermission(request).then(owner(request))
       .then(globalSettings())
       .flatMap(settings -> ServerResponse.ok().bodyValue(settings));
   }
@@ -553,8 +578,9 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       });
   }
 
-  private Mono<Map<String, Object>> requestBodyMap(ServerRequest request) {
+  Mono<Map<String, Object>> requestBodyMap(ServerRequest request) {
     return DataBufferUtils.join(request.bodyToFlux(DataBuffer.class), MAX_JSON_REQUEST_BYTES)
+      .switchIfEmpty(Mono.error(badRequest("JSON 请求体不能为空。")))
       .onErrorMap(DataBufferLimitException.class,
         error -> badRequest("JSON 请求体超过 1 MiB 限制。"))
       .flatMap(buffer -> {
@@ -596,26 +622,45 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           var promptTokens = estimateRequestTokens(canonicalMessages);
           var operation = auxiliaryOperation(body.get("operation"));
           var jobId = nextJobId();
-          return reserveUsage(owner, globalSettings, promptTokens, maxOutputTokens, jobId)
-            .flatMap(reservation -> Mono.defer(() -> modelInvoker.generateText(model, canonicalMessages, maxOutputTokens))
-              .switchIfEmpty(Mono.error(new IllegalStateException("模型没有返回结果。")))
-              .onErrorResume(error -> saveAuthoritativeLog(reservation, operation, model, "error",
-                  limitString(cleanAiFoundationError(error), 4000), startedAt, null, null, null, requestAuditMeta(request))
-                .then(Mono.error(error)))
-              .flatMap(result -> {
-                var response = new LinkedHashMap<String, Object>();
-                response.put("text", limitString(result.text(), MAX_STREAM_TEXT_LENGTH));
-                response.put("reasoning", limitString(result.reasoning(), MAX_STREAM_TEXT_LENGTH));
-                response.put("inputTokens", result.inputTokens());
-                response.put("outputTokens", result.outputTokens());
-                response.put("totalTokens", result.totalTokens());
-                return saveAuthoritativeLog(reservation, operation, model, "success", "", startedAt,
-                    result.inputTokens(), result.outputTokens(), result.totalTokens(), requestAuditMeta(request))
-                  .then(ServerResponse.ok().bodyValue(response));
-              })
-              .doFinally(signal -> releaseUsageReservation(reservation).subscribe()));
+          var meta = requestAuditMeta(request);
+          var resultRef = new java.util.concurrent.atomic.AtomicReference<AiFoundationModelInvoker.TextResult>();
+          return Mono.usingWhen(reserveUsage(owner, globalSettings, promptTokens, maxOutputTokens, jobId),
+              reservation -> Mono.defer(() -> modelInvoker.generateText(model, canonicalMessages, maxOutputTokens))
+                .switchIfEmpty(Mono.error(new IllegalStateException("模型没有返回结果。")))
+                .doOnNext(resultRef::set),
+              reservation -> {
+                var result = resultRef.get();
+                int output = tokenValue(result.outputTokens(),
+                  estimateTokens(stringValue(result.text()) + stringValue(result.reasoning())));
+                return settleTextCall(reservation, saveAuthoritativeLog(reservation, operation, model,
+                  "success", "", startedAt, result.inputTokens(), output, result.totalTokens(), meta));
+              },
+              (reservation, error) -> settleTextCall(reservation, saveAuthoritativeLog(reservation,
+                operation, model, "error", limitString(cleanAiFoundationError(error), 4000),
+                startedAt, null, null, null, meta)),
+              reservation -> Mono.fromRunnable(() -> trackCleanup(settleTextCall(reservation,
+                saveAuthoritativeLog(reservation, operation, model,
+                  shuttingDown.get() ? "interrupted" : "cancelled", "文本请求已中断。",
+                  startedAt, null, null, null, meta)))))
+            .takeUntilOther(stopped.asMono())
+            .flatMap(result -> {
+              var response = new LinkedHashMap<String, Object>();
+              var limit = clampInt(globalSettings.get("maxOutputCharacters"), 4000,
+                MAX_STREAM_TEXT_LENGTH, MAX_STREAM_TEXT_LENGTH);
+              var text = limitString(result.text(), limit);
+              response.put("text", text);
+              response.put("reasoning", limitString(result.reasoning(), limit - text.length()));
+              response.put("inputTokens", result.inputTokens());
+              response.put("outputTokens", result.outputTokens());
+              response.put("totalTokens", result.totalTokens());
+              return ServerResponse.ok().bodyValue(response);
+            });
         });
       });
+  }
+
+  private Mono<Void> settleTextCall(UsageReservation reservation, Mono<Void> audit) {
+    return Flux.concatDelayError(audit, Mono.defer(() -> releaseUsageReservation(reservation))).then();
   }
 
   private Mono<ServerResponse> createChatJob(ServerRequest request) {
@@ -669,17 +714,10 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
             job.put("instanceId", instanceId);
             job.put("heartbeatAt", now);
             job.putAll(requestAuditMeta(request));
-            return reserveUsage(owner, globalSettings, promptTokens, 4096, jobId)
-            .flatMap(reservation -> saveSessionForJob(owner, sessionId, normalizedSession)
-            .flatMap(savedSession -> {
-              job.put("reservedTokens", reservation.reservedTokens);
-              job.put("sessionVersion", sessionVersion(savedSession));
-              return saveJob(owner, jobId, job)
-                .doOnSuccess(ignored -> runChatJob(owner, sessionId, assistantId, jobId, model,
-                  canonicalMessages, promptTokens, globalSettings, reservation))
-                .then(ServerResponse.ok().bodyValue(job));
-            })
-            .onErrorResume(error -> releaseUsageReservation(reservation).then(Mono.error(error))));
+            return createReservedJob(reserveUsage(owner, globalSettings, promptTokens, 4096, jobId),
+              saveSessionForJob(owner, sessionId, normalizedSession, assistantId), job,
+              reservation -> runChatJob(owner, sessionId, assistantId, jobId, model,
+                canonicalMessages, promptTokens, globalSettings, reservation));
           });
         });
       });
@@ -707,7 +745,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           var normalizedSession = normalizeSessionSnapshot(sessionId, owner.name(), sessionBody, maxImageBytes(globalSettings));
           var jobId = nextJobId();
           var now = System.currentTimeMillis();
-          var promptTokens = estimateImagePromptTokens(prompt, canonicalPayload);
+          var promptTokens = estimateImagePromptTokens(stringValue(canonicalPayload.get("prompt")), canonicalPayload);
           var job = new LinkedHashMap<String, Object>();
           job.put("id", jobId);
           job.put("type", "image");
@@ -727,19 +765,36 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           job.put("heartbeatAt", now);
           job.putAll(requestAuditMeta(request));
           var aiPayload = toAiFoundationImagePayload(canonicalPayload);
-          return reserveUsage(owner, globalSettings, promptTokens, 4096, jobId)
-          .flatMap(reservation -> saveSessionForJob(owner, sessionId, normalizedSession)
-          .flatMap(savedSession -> {
-            job.put("reservedTokens", reservation.reservedTokens);
-            job.put("sessionVersion", sessionVersion(savedSession));
-            return saveJob(owner, jobId, job)
-              .doOnSuccess(ignored -> runImageJobV2(owner, sessionId, assistantId, jobId, model, aiPayload,
-                promptTokens, globalSettings, reservation))
-                .then(ServerResponse.ok().bodyValue(job));
-          })
-          .onErrorResume(error -> releaseUsageReservation(reservation).then(Mono.error(error))));
+          return createReservedJob(reserveUsage(owner, globalSettings, promptTokens, 4096, jobId),
+            saveSessionForJob(owner, sessionId, normalizedSession, assistantId), job,
+            reservation -> runImageJobV2(owner, sessionId, assistantId, jobId, model, aiPayload,
+              promptTokens, globalSettings, reservation));
         });
       });
+  }
+
+  Mono<ServerResponse> createReservedJob(Mono<UsageReservation> reserve,
+    Mono<Map<String, Object>> session, Map<String, Object> job, Consumer<UsageReservation> start) {
+    return Mono.usingWhen(reserve, reservation -> session
+        .switchIfEmpty(Mono.error(new IllegalStateException("会话保存失败，请重试。")))
+        .flatMap(saved -> {
+          job.put("reservedTokens", reservation.reservedTokens);
+          job.put("sessionVersion", sessionVersion(saved));
+          return saveJob(reservation.owner, reservation.jobId, job, reservation.day)
+            .then(Mono.fromRunnable(() -> reservation.handoff(start)))
+            .then(ServerResponse.ok().bodyValue(job));
+        }),
+      this::releaseBeforeStart, (reservation, error) -> releaseBeforeStart(reservation),
+      reservation -> Mono.fromRunnable(() -> trackCleanup(releaseBeforeStart(reservation))))
+      .takeUntilOther(stopped.asMono());
+  }
+
+  private Mono<Void> releaseBeforeStart(UsageReservation reservation) {
+    synchronized (reservation) {
+      if (reservation.claimed) return Mono.empty();
+      reservation.claimed = true;
+      return releaseUsageReservation(reservation);
+    }
   }
 
   private Mono<ServerResponse> getJob(ServerRequest request) {
@@ -754,14 +809,19 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
    * record, rather than an SSE connection, is the source of truth for recovery.
    */
   private Mono<ServerResponse> listRecoverableJobs(ServerRequest request) {
-    return owner(request).flatMap(owner -> jobRecordsForOwner(owner)
+    return owner(request).flatMap(this::recoverableJobs)
+      .flatMap(jobs -> ServerResponse.ok().bodyValue(jobs));
+  }
+
+  Mono<List<Map<String, Object>>> recoverableJobs(Account owner) {
+    var cutoff = System.currentTimeMillis() - Duration.ofMinutes(10).toMillis();
+    return jobRecordsForOwner(owner)
       .map(record -> record.job)
-      .filter(job -> JobLifecyclePolicy.isActive(job.get("status"))
-        || jobUpdatedAt(job) >= System.currentTimeMillis() - Duration.ofMinutes(10).toMillis())
-      .sort((left, right) -> Long.compare(jobUpdatedAt(right), jobUpdatedAt(left)))
-      .take(100)
-      .collectList()
-      .flatMap(jobs -> ServerResponse.ok().bodyValue(jobs)));
+      .publish(records -> Flux.merge(
+        records.filter(job -> JobLifecyclePolicy.isActive(job.get("status"))),
+        newest(records.filter(job -> JobLifecyclePolicy.isTerminal(job.get("status")) && jobUpdatedAt(job) >= cutoff),
+          100, this::jobUpdatedAt).flatMapMany(Flux::fromIterable)))
+      .collectList();
   }
 
   private Mono<ServerResponse> jobEvents(ServerRequest request) {
@@ -791,8 +851,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   private Map<String, Object> transientJobEvent(String jobId, Integer promptTokens, Map<String, Object> state,
     String status, String error) {
     var effectivePromptTokens = tokenValue(state.get("_actualInputTokens"), promptTokens);
-    var completionTokens = tokenValue(state.get("_actualOutputTokens"),
-      estimateTokens(stringValue(state.get("reasoning")) + "\n" + stringValue(state.get("content"))));
+    var completionTokens = completionTokens(state);
     var totalTokens = tokenValue(state.get("_actualTotalTokens"),
       effectivePromptTokens + completionTokens);
     var job = new LinkedHashMap<String, Object>();
@@ -840,8 +899,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         jobId);
       return Flux.concatDelayError(
           updateJobAndSession(owner, jobId, state, "cancelled", "用户已停止生成。"),
-          Mono.defer(() -> execution == null ? releasePersistentUsageReservation(reservation)
-            : releaseUsageReservation(execution.reservation())))
+          Mono.defer(() -> releaseUsageReservation(execution == null ? reservation : execution.reservation())))
         .then(fetchJob(owner, jobId))
         .flatMap(saved -> ServerResponse.ok().bodyValue(saved));
     }).switchIfEmpty(ServerResponse.notFound().build()));
@@ -897,7 +955,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
             tokenValue(latest.get("promptTokens"), 0), intValue(latest.get("reservedTokens")), id);
           return updateJobAndSession(owner, id, cancellationState(latest), "interrupted",
               "Halo 重启或任务执行中断，请重新生成。")
-            .then(releasePersistentUsageReservation(reservation));
+            .then(releaseUsageReservation(reservation));
         });
       });
   }
@@ -1093,7 +1151,14 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       .filter(name -> !name.isBlank())
       .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED,
         "请先登录后再使用 AI 聊天。")))
-      .flatMap(storage::account);
+      .flatMap(storage::account)
+      .map(account -> {
+        var expected = request.headers().firstHeader("X-Halo-AI-Account");
+        if (expected != null && !expected.equals(account.namespace())) {
+          throw new ResponseStatusException(HttpStatus.CONFLICT, "账号已切换，请刷新页面后重试。");
+        }
+        return account;
+      });
   }
 
   private Mono<List<Map<String, Object>>> legacyRestItems(ServerRequest request, String plural) {
@@ -1261,8 +1326,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       if (runningJobs.putIfAbsent(key, execution) != null) throw new IllegalStateException("任务已启动。");
       execution.handle().update(work.doFinally(signal -> {
         if (runningJobs.remove(key, execution)) {
-          releaseUsageReservation(reservation).subscribe(null,
-            error -> log.warn("Cannot release Job reservation {}", reservation.jobId, error));
+          trackCleanup(releaseUsageReservation(reservation));
         }
       }).subscribe(null, error -> log.warn("Job {} requires recovery", reservation.jobId, error)));
     }
@@ -1271,6 +1335,13 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   private void runChatJob(Account owner, String sessionId, String assistantId, String jobId, String model,
     List<Map<String, Object>> requestMessages, Integer promptTokens, Map<String, Object> globalSettings,
     UsageReservation reservation) {
+    runChatJob(owner, sessionId, assistantId, jobId, model, requestMessages, promptTokens,
+      globalSettings, reservation, CHAT_JOB_TIMEOUT);
+  }
+
+  void runChatJob(Account owner, String sessionId, String assistantId, String jobId, String model,
+    List<Map<String, Object>> requestMessages, Integer promptTokens, Map<String, Object> globalSettings,
+    UsageReservation reservation, Duration timeout) {
     var state = new LinkedHashMap<String, Object>();
     state.put("content", "");
     state.put("reasoning", "");
@@ -1285,21 +1356,38 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     state.put("_reservedTokens", reservation.reservedTokens);
     state.put("_usageDay", reservation.day);
     var work = Mono.defer(() -> modelInvoker.streamText(model, requestMessages, 4096))
+      .switchIfEmpty(Mono.error(new JobFailure("无法获取模型响应，请确认模型已启用并支持对话。")))
       .flatMap(stream -> stream.deltas()
-        .concatMap(delta -> applyChatDelta(owner, sessionId, assistantId, jobId, promptTokens, state, delta))
+        .concatMap(delta -> applyChatDelta(owner, jobId, promptTokens, state, delta))
         .then(stream.result().doOnNext(result -> applyChatResult(state, result)).then()))
-      .then(Mono.defer(() -> markChatJobFinished(owner, sessionId, assistantId, jobId, promptTokens, state, "success", "")))
-      .onErrorResume(error -> markChatJobFinished(owner, sessionId, assistantId, jobId, promptTokens, state,
-        "error", limitString(cleanAiFoundationError(error), 4000)));
+      .then(Mono.defer(() -> {
+        if (stringValue(state.get("content")).isBlank()) {
+          var message = stringValue(state.get("reasoning")).isBlank()
+            ? "模型未返回回复正文，请稍后重试或更换模型。"
+            : "模型仅返回了思考过程，未返回回复正文，请缩短提示词或更换模型。";
+          return Mono.error(new JobFailure(message));
+        }
+        return updateJobAndSession(owner, jobId, state, "success", "");
+      }))
+      .timeout(timeout)
+      .onErrorResume(error -> updateJobAndSession(owner, jobId, state, "error",
+        jobFailureMessage(error, "对话生成超时，请缩短提示词或稍后重试。")).timeout(JOB_ERROR_WRITE_TIMEOUT));
     startExecution(reservation, state, work);
   }
 
   private void runImageJobV2(Account owner, String sessionId, String assistantId, String jobId, String model,
     Map<String, Object> payload, Integer promptTokens, Map<String, Object> globalSettings,
     UsageReservation reservation) {
+    runImageJobV2(owner, sessionId, assistantId, jobId, model, payload, promptTokens, globalSettings,
+      reservation, IMAGE_JOB_TIMEOUT);
+  }
+
+  void runImageJobV2(Account owner, String sessionId, String assistantId, String jobId, String model,
+    Map<String, Object> payload, Integer promptTokens, Map<String, Object> globalSettings,
+    UsageReservation reservation, Duration timeout) {
     var state = new LinkedHashMap<String, Object>();
     state.put("content", "正在生成图像...");
-    state.put("images", new ArrayList<String>());
+    state.put("images", List.of());
     state.put("_type", "image");
     state.put("_model", model);
     state.put("_sessionId", sessionId);
@@ -1309,40 +1397,38 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     state.put("_reservedTokens", reservation.reservedTokens);
     state.put("_usageDay", reservation.day);
     var maxImageBytes = maxImageBytes(globalSettings);
-    var persistedImages = new CopyOnWriteArrayList<PersistedGeneratedImage>();
-    var resultCommitted = new AtomicBoolean(false);
-    var rollbackStarted = new AtomicBoolean(false);
-    var stream = updateImageJobAndSession(owner, sessionId, assistantId, jobId, promptTokens, state, "running", "")
-      .then(modelInvoker.generateImage(model, payload))
+    var batch = new GeneratedImageBatch(jobId);
+    var work = updateJobAndSession(owner, jobId, state, "running", "")
+      .then(Mono.defer(() -> modelInvoker.generateImage(model, payload)))
+      .switchIfEmpty(Mono.error(new JobFailure("图像模型未返回图片，请修改提示词或更换模型后重试。")))
       .flatMap(result -> {
+        state.put("_actualInputTokens", result.inputTokens());
+        state.put("_actualOutputTokens", result.outputTokens());
+        state.put("_actualTotalTokens", result.totalTokens());
+        if (result.images() == null || result.images().isEmpty()) {
+          return Mono.<Void>error(new JobFailure("图像模型未返回图片，请修改提示词或更换模型后重试。"));
+        }
+        if (result.images().size() > MAX_IMAGE_RESULTS_PER_REQUEST) {
+          return Mono.<Void>error(new JobFailure("模型返回的图片数量超过限制，请减少生成数量后重试。"));
+        }
         return Flux.fromIterable(result.images())
-          .concatMap(image -> persistGeneratedImage(image, maxImageBytes)
-            .doOnNext(persistedImages::add))
+          .concatMap(image -> persistGeneratedImage(image, maxImageBytes, batch))
           .collectList()
           .flatMap(images -> {
-            mergeImages(state, images.stream().map(PersistedGeneratedImage::permalink).toList(), maxImageBytes);
-            state.put("_actualInputTokens", result.inputTokens());
-            state.put("_actualOutputTokens", result.outputTokens());
-            state.put("_actualTotalTokens", result.totalTokens());
-            state.put("content", images.isEmpty() ? "图像模型完成了请求，但没有返回图像。" : "已生成图像：");
-            return updateImageJobAndSession(owner, sessionId, assistantId, jobId, promptTokens, state, "success", "")
-              .doOnSuccess(ignored -> resultCommitted.set(true));
-          })
-          .onErrorResume(error -> rollbackGeneratedImagesOnce(persistedImages, rollbackStarted)
-            .then(Mono.error(error)));
-      });
-    var work = stream
-      .onErrorResume(error -> updateImageJobAndSession(owner, sessionId, assistantId, jobId, promptTokens, state,
-        "error", limitString(cleanAiFoundationError(error), 4000)))
-      .doFinally(signal -> {
-        if (!resultCommitted.get()) {
-          rollbackGeneratedImagesOnce(persistedImages, rollbackStarted).subscribe();
-        }
-      });
+            state.put("images", images);
+            state.put("content", "已生成图像：");
+            return updateJobAndSession(owner, jobId, state, "success", "", batch);
+          });
+      })
+      .timeout(timeout)
+      .onErrorResume(error -> updateJobAndSession(owner, jobId, state, "error",
+        jobFailureMessage(error, "图像生成或附件保存超时，请稍后重试，或联系管理员检查模型和存储。"))
+        .timeout(JOB_ERROR_WRITE_TIMEOUT))
+      .doFinally(signal -> batch.rollbackUnlessCommitted());
     startExecution(reservation, state, work);
   }
 
-  private Mono<Void> applyChatDelta(Account owner, String sessionId, String assistantId, String jobId,
+  private Mono<Void> applyChatDelta(Account owner, String jobId,
     Integer promptTokens, Map<String, Object> state,
     AiFoundationModelInvoker.TextDelta delta) {
     if ("error".equals(delta.type())) {
@@ -1368,7 +1454,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     if (!shouldPersistRunningState(state)) {
       return Mono.empty();
     }
-    return updateChatJobAndSession(owner, sessionId, assistantId, jobId, promptTokens, state, "running", "");
+    return updateJobAndSession(owner, jobId, state, "running", "");
   }
 
   private void applyChatResult(Map<String, Object> state,
@@ -1391,197 +1477,169 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     state.put("_actualTotalTokens", result.totalTokens());
   }
 
-  private String generatedImageReference(AiFoundationModelInvoker.GeneratedImage image) {
-    if (image == null) {
-      return "";
+  // Only locally constructed messages may bypass provider error redaction.
+  private static final class JobFailure extends RuntimeException {
+    JobFailure(String message) {
+      super(message);
     }
-    if (!stringValue(image.url()).isBlank()) {
-      return image.url();
-    }
-    var base64 = stringValue(image.base64());
-    if (base64.isBlank() || base64.startsWith("data:")) {
-      return base64;
-    }
-    var mediaType = stringValue(image.mediaType());
-    return "data:" + (mediaType.isBlank() ? "image/png" : mediaType) + ";base64," + base64;
   }
 
-  private Mono<PersistedGeneratedImage> persistGeneratedImage(AiFoundationModelInvoker.GeneratedImage image,
-    long maxImageBytes) {
-    return Mono.fromCallable(() -> generatedImageBytes(image, maxImageBytes))
-      .subscribeOn(Schedulers.boundedElastic())
+  private String jobFailureMessage(Throwable error, String timeoutMessage) {
+    if (error instanceof JobFailure) return error.getMessage();
+    if (error instanceof java.util.concurrent.TimeoutException) return timeoutMessage;
+    return cleanAiFoundationError(error);
+  }
+
+  // An uploaded attachment already exists while its permalink is still pending. Transfer
+  // ownership to the persisted Job only when its success write is actually acknowledged.
+  private final class GeneratedImageBatch {
+    private final String jobId;
+    private final List<Attachment> pending = new ArrayList<>();
+    private boolean closed;
+
+    GeneratedImageBatch(String jobId) {
+      this.jobId = jobId;
+    }
+
+    synchronized void uploaded(Attachment attachment) {
+      if (closed) trackCleanup(rollback(attachment));
+      else pending.add(attachment);
+    }
+
+    synchronized void commit() {
+      closed = true;
+      pending.clear();
+    }
+
+    synchronized void rollbackUnlessCommitted() {
+      if (closed) return;
+      closed = true;
+      if (!pending.isEmpty()) {
+        trackCleanup(Flux.fromIterable(List.copyOf(pending)).flatMap(this::rollback,
+          MAX_IMAGE_RESULTS_PER_REQUEST).then());
+        pending.clear();
+      }
+    }
+
+    private Mono<Void> rollback(Attachment attachment) {
+      return Mono.defer(() -> attachmentService.delete(attachment))
+        .timeout(IMAGE_ROLLBACK_TIMEOUT)
+        .onErrorResume(error -> {
+          log.warn("Job {} could not roll back attachment {} ({})", jobId, idOf(attachment),
+            error.getClass().getSimpleName());
+          return Mono.empty();
+        }).then();
+    }
+  }
+
+  private Mono<String> persistGeneratedImage(AiFoundationModelInvoker.GeneratedImage image,
+    long maxImageBytes, GeneratedImageBatch batch) {
+    return generatedImageBytes(image, maxImageBytes)
+      .publishOn(Schedulers.boundedElastic())
       .map(bytes -> ImageUploadPolicy.sanitize(bytes, maxImageBytes))
       .flatMap(sanitized -> attachmentService.upload(null, null, "ai-generated.png",
           Flux.just(DefaultDataBufferFactory.sharedInstance.wrap(sanitized.bytes())),
           MediaType.parseMediaType(sanitized.mediaType()))
-        .flatMap(attachment -> attachmentService.getPermalink(attachment)
-          .map(permalink -> new PersistedGeneratedImage(attachment, permalink.toString()))
-          .onErrorResume(error -> attachmentService.delete(attachment).then(Mono.error(error)))))
-      .onErrorMap(error -> new IllegalStateException("无法将生成图片保存到 Halo 附件库。", error));
+        .doOnNext(batch::uploaded)
+        .flatMap(attachmentService::getPermalink))
+      .map(uri -> normalizeGeneratedImageReference(uri.toString(), maxImageBytes))
+      .filter(link -> !link.isBlank())
+      .switchIfEmpty(Mono.error(new JobFailure("无法获取生成图片的访问链接，请联系管理员检查附件存储。")))
+      .onErrorMap(error -> !(error instanceof JobFailure) && !(error instanceof java.util.concurrent.TimeoutException),
+        error -> new JobFailure("生成图片校验或保存失败，请检查图片格式、大小和 Halo 附件存储。"));
   }
 
-  private Mono<Void> rollbackGeneratedImages(List<PersistedGeneratedImage> images) {
-    return Flux.fromIterable(images)
-      .concatMap(image -> attachmentService.delete(image.attachment())
-        .onErrorResume(error -> {
-          log.warn("Unable to roll back generated attachment {}", image.attachment().getMetadata().getName(), error);
-          return Mono.empty();
-        }))
-      .then();
-  }
-
-  private Mono<Void> rollbackGeneratedImagesOnce(List<PersistedGeneratedImage> images,
-    AtomicBoolean rollbackStarted) {
-    if (images.isEmpty() || !rollbackStarted.compareAndSet(false, true)) {
-      return Mono.empty();
-    }
-    return rollbackGeneratedImages(images);
-  }
-
-  private byte[] generatedImageBytes(AiFoundationModelInvoker.GeneratedImage image, long maxImageBytes) throws IOException {
+  private Mono<byte[]> generatedImageBytes(AiFoundationModelInvoker.GeneratedImage image, long maxImageBytes) {
+    var limit = Math.min(maxImageBytes, HARD_MAX_IMAGE_BYTES);
     var base64 = stringValue(image == null ? null : image.base64());
     if (!base64.isBlank()) {
       var value = base64.startsWith("data:") ? base64.substring(base64.indexOf(',') + 1) : base64;
-      return RemoteImageContentPolicy.decodeBase64(value, Math.min(maxImageBytes, HARD_MAX_IMAGE_BYTES));
+      return Mono.fromCallable(() -> RemoteImageContentPolicy.decodeBase64(value, limit))
+        .subscribeOn(Schedulers.boundedElastic());
     }
-    var value = stringValue(image == null ? null : image.url());
-    var uri = RemoteImageContentPolicy.requirePublicHttpsUri(value);
-    var connection = (HttpURLConnection) new URL(uri.toString()).openConnection();
-    connection.setConnectTimeout((int) GENERATED_IMAGE_DOWNLOAD_TIMEOUT.toMillis());
-    connection.setReadTimeout((int) GENERATED_IMAGE_DOWNLOAD_TIMEOUT.toMillis());
-    connection.setInstanceFollowRedirects(false);
-    connection.setRequestProperty(HttpHeaders.ACCEPT, "image/png,image/jpeg");
-    var length = connection.getContentLengthLong();
-    if (length > maxImageBytes || length > HARD_MAX_IMAGE_BYTES) {
-      throw new IOException("生成图片超过大小限制。");
-    }
-    if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) {
-      throw new IOException("生成图片下载失败，HTTP " + connection.getResponseCode());
-    }
-    try (InputStream input = connection.getInputStream(); var output = new java.io.ByteArrayOutputStream()) {
-      input.transferTo(new java.io.FilterOutputStream(output) {
-        @Override public void write(byte[] buffer, int offset, int length) throws IOException {
-          if (output.size() + length > maxImageBytes || output.size() + length > HARD_MAX_IMAGE_BYTES) {
-            throw new IOException("生成图片超过大小限制。");
-          }
-          super.write(buffer, offset, length);
-        }
-      });
-      return output.toByteArray();
-    } finally {
-      connection.disconnect();
-    }
+    return GeneratedImageDownload.fetch(stringValue(image == null ? null : image.url()), limit);
   }
 
-  private Mono<Void> markChatJobFinished(Account owner, String sessionId, String assistantId, String jobId,
-    Integer promptTokens, Map<String, Object> state, String status, String error) {
-    if ("success".equals(status)
-      && stringValue(state.get("content")).isBlank()
-      && !stringValue(state.get("reasoning")).isBlank()) {
-      state.put("content", "模型仅返回了思考过程，未返回最终文本。");
-    }
-    if ("success".equals(status) && stringValue(state.get("content")).isBlank()) {
-      state.put("content", "模型没有返回文本内容。");
-    }
-    state.put("reasoningOpen", false);
-    return updateChatJobAndSession(owner, sessionId, assistantId, jobId, promptTokens, state, status, error);
+  // Never count a placeholder, cancellation notice or error message as provider output.
+  private int completionTokens(Map<String, Object> state) {
+    var reasoning = stringValue(state.get("reasoning"));
+    var content = stringValue(state.get("content"));
+    var estimate = "image".equals(state.get("_type")) || (reasoning.isBlank() && content.isBlank())
+      ? 0 : estimateTokens(reasoning + "\n" + content);
+    return tokenValue(state.get("_actualOutputTokens"), estimate);
   }
 
   Mono<Void> updateJobAndSession(Account owner, String jobId, Map<String, Object> state, String status,
     String error) {
-    if ("interrupted".equals(status) || "cancelled".equals(status)) {
-      state = new LinkedHashMap<>(state);
-      state.put("reasoningOpen", false);
-      if ("image".equals(state.get("_type")) || stringValue(state.get("content")).isBlank()) {
-        state.put("content", "cancelled".equals(status) ? "已停止生成。" : error);
-        state.put("images", List.of());
-      }
-    }
+    return updateJobAndSession(owner, jobId, state, status, error, null);
+  }
+
+  private Mono<Void> updateJobAndSession(Account owner, String jobId, Map<String, Object> state, String status,
+    String error, GeneratedImageBatch batch) {
+    var terminal = JobLifecyclePolicy.isTerminal(status);
     var type = stringValue(state.get("_type"));
     var sessionId = stringValue(state.get("_sessionId"));
-    var assistantId = stringValue(state.get("_assistantId"));
-    var promptTokens = intValue(state.get("_promptTokens"));
-    if ("image".equals(type)) {
-      return updateImageJobAndSession(owner, sessionId, assistantId, jobId, promptTokens, state, status, error);
-    }
-    return updateChatJobAndSession(owner, sessionId, assistantId, jobId, promptTokens, state, status, error);
-  }
-
-  private Mono<Void> updateChatJobAndSession(Account owner, String sessionId, String assistantId, String jobId,
-    Integer promptTokens, Map<String, Object> state, String status, String error) {
-    return fetchSessionSnapshot(owner, sessionId).flatMap(session -> fetchJob(owner, jobId).flatMap(job -> {
+    var promptTokens = tokenValue(state.get("_actualInputTokens"), intValue(state.get("_promptTokens")));
+    var completionTokens = completionTokens(state);
+    var totalTokens = tokenValue(state.get("_actualTotalTokens"), saturatedTokenSum(promptTokens, completionTokens));
+    return fetchJob(owner, jobId).flatMap(job -> {
       if (JobLifecyclePolicy.isTerminal(job.get("status"))) return Mono.empty();
       var now = System.currentTimeMillis();
-      var effectivePromptTokens = tokenValue(state.get("_actualInputTokens"), promptTokens);
-      var completionTokens = tokenValue(state.get("_actualOutputTokens"),
-        estimateTokens(stringValue(state.get("reasoning")) + "\n" + stringValue(state.get("content"))));
-      var totalTokens = tokenValue(state.get("_actualTotalTokens"),
-        effectivePromptTokens + completionTokens);
-      job.put("id", jobId);
-      job.put("sessionId", sessionId);
-      job.put("assistantId", assistantId);
       job.put("status", status);
       job.put("error", error);
       job.put("updatedAt", now);
       job.put("instanceId", instanceId);
       job.put("heartbeatAt", now);
-      job.put("content", state.get("content"));
-      job.put("reasoning", state.get("reasoning"));
-      job.put("reasoningOpen", state.get("reasoningOpen"));
-      job.put("promptTokens", effectivePromptTokens);
+      job.put("promptTokens", promptTokens);
       job.put("completionTokens", completionTokens);
       job.put("totalTokens", totalTokens);
-      var audit = JobLifecyclePolicy.isTerminal(status)
-        ? AuditRecordFactory.create(owner.name(), sessionId, stringValue(session.get("title")),
-          "chat", "chat", job.get("model"), status, error,
-          nullToZero(longValue(job.get("createdAt"))), now, effectivePromptTokens,
-          completionTokens, totalTokens, job) : null;
-      return updateSessionResult(owner, sessionId, data -> mergeChatJobResult(data, assistantId, state, status,
-          now, effectivePromptTokens, completionTokens, totalTokens))
-        .defaultIfEmpty(sessionVersion(session))
-        .flatMap(version -> {
-          job.put("sessionVersion", version);
-          return persistJobProgress(owner, jobId, job, audit);
+      var content = stringValue(state.get("content"));
+      if ("image".equals(type)) {
+        var failed = terminal && !"success".equals(status);
+        if (failed) content = "cancelled".equals(status) ? "已停止生成。" : error;
+        job.put("images", failed ? List.of() : listOfStrings(state.get("images")));
+      } else {
+        var reasoning = stringValue(state.get("reasoning"));
+        if (terminal && content.isBlank()) {
+          content = "cancelled".equals(status) ? "已停止生成。" : error;
+        }
+        job.put("reasoning", reasoning);
+        job.put("reasoningOpen", !terminal && Boolean.TRUE.equals(state.get("reasoningOpen")));
+      }
+      job.put("content", content);
+      if (terminal && writeMapValue(job).getBytes(StandardCharsets.UTF_8).length > MAX_SESSION_JSON_LENGTH) {
+        compactFailedResult(job, "回复内容过大，无法保存，请缩短输出后重试。");
+      }
+      return updateSessionResult(owner, job)
+        .onErrorResume(failure -> {
+          if (!terminal) return Mono.error(failure);
+          // A full or unavailable session must not prevent the Job, SSE and audit from finishing.
+          log.warn("Job {} cannot merge reply into session ({})", jobId, failure.getClass().getSimpleName());
+          compactFailedResult(job, "会话超出限制或写入失败，请新建会话后重试，或联系管理员检查存储。");
+          return updateSessionResult(owner, job).onErrorResume(retryFailure -> {
+            log.warn("Job {} cannot update session status ({})", jobId, retryFailure.getClass().getSimpleName());
+            return Mono.empty();
+          });
+        })
+        .defaultIfEmpty(Map.of())
+        .flatMap(session -> {
+          if (!session.isEmpty()) job.put("sessionVersion", sessionVersion(session));
+          var audit = terminal
+            ? AuditRecordFactory.create(owner.name(), sessionId, stringValue(session.get("title")),
+              type, type, job.get("model"), stringValue(job.get("status")), stringValue(job.get("error")),
+              nullToZero(longValue(job.get("createdAt"))), now, promptTokens,
+              completionTokens, totalTokens, job) : null;
+          return persistJobProgress(owner, jobId, job, audit, batch);
         });
-    }));
+    });
   }
 
-  private Mono<Void> updateImageJobAndSession(Account owner, String sessionId, String assistantId, String jobId,
-    Integer promptTokens, Map<String, Object> state, String status, String error) {
-    return fetchSessionSnapshot(owner, sessionId).flatMap(session -> fetchJob(owner, jobId).flatMap(job -> {
-      if (JobLifecyclePolicy.isTerminal(job.get("status"))) return Mono.empty();
-      var now = System.currentTimeMillis();
-      var images = listOfStrings(state.get("images")).stream().limit(MAX_IMAGES_PER_MESSAGE).collect(Collectors.toList());
-      var effectivePromptTokens = tokenValue(state.get("_actualInputTokens"), promptTokens);
-      var completionTokens = tokenValue(state.get("_actualOutputTokens"), 0);
-      var totalTokens = tokenValue(state.get("_actualTotalTokens"),
-        effectivePromptTokens + completionTokens);
-      job.put("id", jobId);
-      job.put("sessionId", sessionId);
-      job.put("assistantId", assistantId);
-      job.put("status", status);
-      job.put("error", error);
-      job.put("updatedAt", now);
-      job.put("instanceId", instanceId);
-      job.put("heartbeatAt", now);
-      job.put("content", limitString(stringValue(state.get("content")), MAX_CONTENT_LENGTH));
-      job.put("images", images);
-      job.put("promptTokens", effectivePromptTokens);
-      job.put("completionTokens", completionTokens);
-      job.put("totalTokens", totalTokens);
-      var audit = JobLifecyclePolicy.isTerminal(status)
-        ? AuditRecordFactory.create(owner.name(), sessionId, stringValue(session.get("title")),
-          "image", "image", job.get("model"), status, error,
-          nullToZero(longValue(job.get("createdAt"))), now, effectivePromptTokens,
-          completionTokens, totalTokens, job) : null;
-      return updateSessionResult(owner, sessionId, data -> mergeImageJobResult(data, assistantId, state,
-          images, status, now, effectivePromptTokens, completionTokens, totalTokens))
-        .defaultIfEmpty(sessionVersion(session))
-        .flatMap(version -> {
-          job.put("sessionVersion", version);
-          return persistJobProgress(owner, jobId, job, audit);
-        });
-    }));
+  private void compactFailedResult(Map<String, Object> job, String explanation) {
+    if ("success".equals(job.get("status"))) job.put("status", "error");
+    job.put("error", explanation);
+    job.put("content", explanation);
+    if ("image".equals(job.get("type"))) job.put("images", List.of());
+    else job.put("reasoning", "");
   }
 
   private Mono<AiChatSession> upsertSession(AiChatSession session) {
@@ -1807,20 +1865,29 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   }
 
   // A deleted or quarantined conversation must never be recreated by a late Job.
-  private Mono<Long> updateSessionResult(Account owner, String sessionId, Consumer<Map<String, String>> merge) {
+  private Mono<Map<String, Object>> updateSessionResult(Account owner, Map<String, Object> job) {
+    return updateSessionResult(owner, job, null);
+  }
+
+  private Mono<Map<String, Object>> updateSessionResult(Account owner, Map<String, Object> job,
+    Long expectedVersion) {
+    var sessionId = stringValue(job.get("sessionId"));
     return storage.fetch(owner, SESSION, sessionId)
       .filter(item -> item.getData().containsKey("session"))
       .flatMap(item -> {
         var data = new LinkedHashMap<>(item.getData());
-        merge.accept(data);
+        var session = readMapValue(data.get("session"));
+        if (expectedVersion != null && sessionVersion(session) != expectedVersion) return Mono.empty();
+        mergeJobResult(session, job);
+        data.put("session", writeMapValue(session));
         item.setData(data);
-        return client.update(item);
+        return client.update(item).thenReturn(session);
       })
-      .map(updated -> sessionVersion(readMapValue(updated.getData().get("session"))))
       .retryWhen(Retry.backoff(4, Duration.ofMillis(60)).filter(this::isOptimisticLockConflict));
   }
 
-  private Mono<Map<String, Object>> saveSessionForJob(Account owner, String sessionId, Map<String, Object> session) {
+  private Mono<Map<String, Object>> saveSessionForJob(Account owner, String sessionId,
+    Map<String, Object> session, String assistantId) {
     return updateSessionStore(owner, sessionId, data -> {
       if (isSessionTombstoned(data)) {
         throw new ResponseStatusException(HttpStatus.CONFLICT,
@@ -1828,10 +1895,21 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       }
       var existing = readMapValue(data.get("session"));
       var merged = mergeSessionForJob(existing, session);
+      validateReplySlot(listOfMaps(merged.get("messages")), assistantId);
       merged.put("_version", sessionVersion(existing) + 1);
       enforceSessionSize(merged);
       data.put("session", writeMapValue(merged));
     }).map(updated -> readMapValue(updated.getData().get("session")));
+  }
+
+  private void validateReplySlot(List<Map<String, Object>> messages, String assistantId) {
+    var matches = messages.stream().filter(message -> assistantId.equals(message.get("id"))).toList();
+    if (matches.size() > 1 || (!matches.isEmpty() && !"assistant".equals(matches.getFirst().get("role")))) {
+      throw badRequest("AI 回复标识与其他消息冲突，请刷新会话后重试。");
+    }
+    if (messages.size() + (matches.isEmpty() ? 1 : 0) > MAX_MESSAGES_PER_SESSION) {
+      throw badRequest("当前会话没有足够空间保存新回复，请新建会话后重试。");
+    }
   }
 
   private boolean isSessionTombstoned(Map<String, String> data) {
@@ -1865,105 +1943,52 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     return merged;
   }
 
-  private void mergeChatJobResult(Map<String, String> data, String assistantId,
-    Map<String, Object> state, String status, long now, Integer promptTokens, Integer completionTokens,
-    Integer totalTokens) {
-    if (isSessionTombstoned(data)) {
-      return;
-    }
-    var session = readMapValue(data.get("session"));
-    if (stringValue(session.get("id")).isBlank()) {
-      return;
-    }
+  private void mergeJobResult(Map<String, Object> session, Map<String, Object> job) {
+    var assistantId = stringValue(job.get("assistantId"));
     var messages = listOfMaps(session.get("messages"));
-    Map<String, Object> assistant = null;
-    for (var message : messages) {
-      if (assistantId.equals(stringValue(message.get("id")))) {
-        assistant = message;
-        break;
-      }
+    validateReplySlot(messages, assistantId);
+    var assistant = messages.stream().filter(message -> assistantId.equals(message.get("id")))
+      .findFirst().orElseGet(() -> {
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("id", assistantId);
+        reply.put("role", "assistant");
+        reply.put("createdAt", job.get("updatedAt"));
+        messages.add(reply);
+        return reply;
+      });
+    for (var key : List.of("content", "reasoning", "reasoningOpen", "images", "status", "updatedAt",
+      "promptTokens", "completionTokens", "totalTokens")) {
+      if (job.containsKey(key)) assistant.put(key, job.get(key));
     }
-    if (assistant == null) {
-      assistant = new LinkedHashMap<>();
-      assistant.put("id", assistantId);
-      assistant.put("role", "assistant");
-      assistant.put("createdAt", now);
-      messages.add(assistant);
-    }
-    assistant.put("content", limitString(stringValue(state.get("content")), MAX_CONTENT_LENGTH));
-    assistant.put("reasoning", limitString(stringValue(state.get("reasoning")), MAX_REASONING_LENGTH));
-    assistant.put("reasoningOpen", state.get("reasoningOpen"));
-    assistant.put("streaming", "running".equals(status));
-    assistant.put("status", status);
-    assistant.put("updatedAt", now);
-    assistant.put("promptTokens", promptTokens);
-    assistant.put("completionTokens", completionTokens);
-    assistant.put("totalTokens", totalTokens);
-    if (!stringValue(state.get("_type")).isBlank() && !stringValue(state.get("_model")).isBlank()) {
-      assistant.put("generation", Map.of("type", stringValue(state.get("_type")), "model", stringValue(state.get("_model"))));
+    assistant.put("streaming", JobLifecyclePolicy.isActive(job.get("status")));
+    if (!stringValue(job.get("type")).isBlank() && !stringValue(job.get("model")).isBlank()) {
+      assistant.put("generation", Map.of("type", job.get("type"), "model", job.get("model")));
     }
     session.put("messages", messages);
     session.put("_version", sessionVersion(session) + 1);
     enforceSessionSize(session);
-    data.put("session", writeMapValue(session));
   }
 
-  private void mergeImageJobResult(Map<String, String> data, String assistantId,
-    Map<String, Object> state, List<String> images, String status, long now,
-    Integer promptTokens, Integer completionTokens, Integer totalTokens) {
-    if (isSessionTombstoned(data)) {
-      return;
-    }
-    var session = readMapValue(data.get("session"));
-    if (stringValue(session.get("id")).isBlank()) {
-      return;
-    }
-    var messages = listOfMaps(session.get("messages"));
-    Map<String, Object> assistant = null;
-    for (var message : messages) {
-      if (assistantId.equals(stringValue(message.get("id")))) {
-        assistant = message;
-        break;
-      }
-    }
-    if (assistant == null) {
-      assistant = new LinkedHashMap<>();
-      assistant.put("id", assistantId);
-      assistant.put("role", "assistant");
-      assistant.put("createdAt", now);
-      messages.add(assistant);
-    }
-    assistant.put("content", limitString(stringValue(state.get("content")), MAX_CONTENT_LENGTH));
-    assistant.put("images", images);
-    assistant.put("streaming", "running".equals(status));
-    assistant.put("status", status);
-    assistant.put("updatedAt", now);
-    assistant.put("promptTokens", promptTokens);
-    assistant.put("completionTokens", completionTokens);
-    assistant.put("totalTokens", totalTokens);
-    if (!stringValue(state.get("_type")).isBlank() && !stringValue(state.get("_model")).isBlank()) {
-      assistant.put("generation", Map.of("type", stringValue(state.get("_type")), "model", stringValue(state.get("_model"))));
-    }
-    session.put("messages", messages);
-    session.put("_version", sessionVersion(session) + 1);
-    enforceSessionSize(session);
-    data.put("session", writeMapValue(session));
-  }
-
-  private Mono<Void> saveJob(Account owner, String jobId, Map<String, Object> job) {
+  private Mono<Void> saveJob(Account owner, String jobId, Map<String, Object> job, String day) {
     return mutateOwned(owner, JOB, jobId, data -> {
       var serialized = writeMapValue(job);
       if (serialized.getBytes(StandardCharsets.UTF_8).length > MAX_SESSION_JSON_LENGTH) throw new IllegalStateException("Job 快照过大，无法安全保存。");
       data.put("job", serialized);
+      data.put("_usageDay", day);
     }).then();
   }
 
   private Mono<Void> persistJobProgress(Account owner, String id, Map<String, Object> job,
-    Map<String, Object> audit) {
+    Map<String, Object> audit, GeneratedImageBatch batch) {
     return storage.fetch(owner, JOB, id).flatMap(item -> {
       var data = new LinkedHashMap<>(item.getData());
       var current = readMapValue(data.get("job"));
-      if (JobLifecyclePolicy.isTerminal(current.get("status"))) return Mono.<ConfigMap>empty();
+      if (JobLifecyclePolicy.isTerminal(current.get("status"))) {
+        // A concurrent cancellation can win between the session write and the Job CAS.
+        // Restore its result only if our provisional reply is still the latest snapshot.
+        var version = longValue(job.get("sessionVersion"));
+        return version == null ? Mono.empty() : updateSessionResult(owner, current, version).then(Mono.empty());
+      }
       var serialized = writeMapValue(job);
       if (serialized.getBytes(StandardCharsets.UTF_8).length > MAX_SESSION_JSON_LENGTH) {
         return Mono.error(new IllegalStateException("Job 快照过大，无法安全保存。"));
@@ -1971,9 +1996,17 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       data.put("job", serialized);
       if (audit != null) data.put("_pendingAudit", writeMapValue(audit));
       item.setData(data);
-      return client.update(item);
+      var write = client.update(item)
+        .switchIfEmpty(Mono.error(new JobFailure("任务保存失败，请稍后刷新页面检查结果。")));
+      if (audit == null) return write;
+      // A failed acknowledgement need not mean the write failed. Check the exact persisted
+      // result before rolling back its attachments, emitting an error or abandoning settlement.
+      return write.onErrorResume(error -> storage.fetch(owner, JOB, id)
+        .filter(saved -> serialized.equals(saved.getData().get("job")))
+        .switchIfEmpty(Mono.error(error)));
     }).retryWhen(Retry.backoff(4, Duration.ofMillis(60)).filter(this::isOptimisticLockConflict))
       .flatMap(item -> {
+        if (batch != null && "success".equals(job.get("status"))) batch.commit();
         emitJobEvent(owner, id, job);
         if (audit == null) return Mono.empty();
         // A committed model result must not become a model error on an accounting failure.
@@ -1992,7 +2025,9 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       || intValue(audit.get("totalTokens")) == null) {
       return Mono.error(new IllegalStateException("任务结算数据无效，请联系管理员。"));
     }
-    var day = dayKey(longValue(audit.get("time")));
+    // New calls settle on their reservation day even across midnight. Older receipts
+    // must keep the finish-day convention under which they may already have been applied.
+    var day = item.getData().getOrDefault("_usageDay", dayKey(longValue(audit.get("time"))));
     var receipt = "_applied-" + id;
     // The receipt and counter share one optimistic write. Keep it until the Job acknowledges
     // both effects. A retry after any of the three writes can safely resume.
@@ -2038,7 +2073,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           .filter(job -> job.getData().containsKey("_pendingAudit"))
           .flatMap(job -> {
             data.put(receipt, "1");
-            data.put("tokens", String.valueOf(saturatedTokenSum(tokenValue(data.get("tokens"), 0), tokens)));
+            this.usage.release(data, id, 0);
+            data.put("tokens", String.valueOf(saturatedTokenSum(this.usage.tokens(data), tokens)));
             data.put("updatedAt", String.valueOf(System.currentTimeMillis()));
             usage.setData(data);
             return client.update(usage);
@@ -2071,7 +2107,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     var job = Map.<String, Object>of("owner", owner.name(), "id", reservation.jobId,
       "type", "text", "status", status, "createdAt", startedAt, "updatedAt", finishedAt);
     return storage.create(owner, JOB, reservation.jobId, Map.of(
-        "job", writeMapValue(job), "_pendingAudit", writeMapValue(audit), "_auxiliary", "true"))
+        "job", writeMapValue(job), "_pendingAudit", writeMapValue(audit), "_auxiliary", "true",
+        "_usageDay", reservation.day))
       .flatMap(item -> settleJob(owner, reservation.jobId, item)
         .onErrorResume(failure -> {
           log.warn("Text operation {} pending audit settlement ({})", reservation.jobId,
@@ -2108,22 +2145,23 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       .then();
   }
 
-  private Mono<Void> deleteExcessJobs(int maxJobsPerUser) {
+  Mono<Void> deleteExcessJobs(int maxJobsPerUser) {
     return jobRecords()
       .filter(record -> isTerminalJobStatus(record.job.get("status"))
         && !record.configMap.getData().containsKey("_pendingAudit"))
-      .collectList()
-      .flatMapMany(records -> {
-        var grouped = records.stream().collect(Collectors.groupingBy(record -> stringValue(record.job.get("owner"))));
-        var toDelete = new ArrayList<JobRecord>();
-        grouped.values().forEach(items -> {
-          items.sort((left, right) -> Long.compare(jobUpdatedAt(right.job), jobUpdatedAt(left.job)));
-          if (items.size() > maxJobsPerUser) {
-            toDelete.addAll(items.subList(maxJobsPerUser, items.size()));
-          }
-        });
-        return Flux.fromIterable(toDelete);
-      })
+      .collectMultimap(record -> stringValue(record.job.get("owner")))
+      .flatMapMany(groups -> Flux.fromIterable(groups.entrySet()))
+      .filter(group -> !group.getKey().isBlank() && group.getValue().size() > maxJobsPerUser)
+      .flatMap(group -> storage.account(group.getKey())
+        .onErrorResume(ResponseStatusException.class, failure -> {
+          // Do not trim a removed user's records against a namesake's count budget.
+          if (failure.getStatusCode() == HttpStatus.UNAUTHORIZED) return Mono.empty();
+          return Mono.error(failure);
+        })
+        .flatMapMany(account -> Flux.fromIterable(group.getValue())
+          .filter(record -> storage.owns(account, JOB, record.configMap))
+          .sort((left, right) -> Long.compare(jobUpdatedAt(right.job), jobUpdatedAt(left.job)))
+          .skip(maxJobsPerUser)), 4)
       .flatMap(record -> client.delete(record.configMap).then())
       .then();
   }
@@ -2150,9 +2188,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       )
       .filter(configMap -> {
         var data = configMap.getData();
-        if (data == null) {
-          return true;
-        }
+        if (data == null || data.keySet().stream().anyMatch(key -> key.startsWith("_applied-"))
+          || !"{}".equals(data.getOrDefault("reservations", "{}"))) return false;
         var updatedAt = nullToZero(longValue(data.get("updatedAt")));
         return updatedAt > 0 && updatedAt < cutoff;
       })
@@ -2189,7 +2226,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       .then();
   }
 
-  private Mono<Void> deleteExpiredSessionTombstones(long cutoff) {
+  Mono<Void> deleteExpiredSessionTombstones(long cutoff) {
+    var accounts = Mono.defer(storage::accountsByNamespace).cache();
     return client.list(
         ConfigMap.class,
         item -> isKind(item, SESSION),
@@ -2197,13 +2235,27 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       )
       .filter(configMap -> {
         var data = configMap.getData();
-        if (data == null || data.containsKey("session")) {
-          return false;
-        }
+        if (!isSessionTombstoned(data)) return false;
         var deletedAt = longValue(data.get("deletedAt"));
-        return deletedAt != null && deletedAt < cutoff;
+        return deletedAt != null && deletedAt > 0 && deletedAt < cutoff;
       })
-      .flatMap(configMap -> client.delete(configMap).then())
+      // A legacy store may become readable after the snapshot was deleted. Keep
+      // the marker until every matching store is verified and its copy is gone.
+      .concatMap(marker -> {
+        var annotations = marker.getMetadata().getAnnotations();
+        var namespace = marker.getData().getOrDefault("_account",
+          annotations == null ? null : annotations.get(VERIFIED));
+        if (namespace == null) return Mono.empty();
+        return accounts.flatMap(index -> Mono.justOrEmpty(index.get(namespace)))
+          .filter(account -> storage.owns(account, SESSION, marker))
+          .flatMap(account -> storage.clearVerifiedSessionCopies(account, storage.tombstoneId(account, marker)))
+          .filter(Boolean::booleanValue)
+          .flatMap(removed -> client.delete(marker))
+          .onErrorResume(error -> {
+            log.warn("Session marker cleanup deferred for {} ({})", idOf(marker), error.getClass().getSimpleName());
+            return Mono.empty();
+          });
+      })
       .then();
   }
 
@@ -2246,15 +2298,16 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   }
 
   private Mono<Void> deleteSessionStore(Account owner, String sessionId) {
-    return updateSessionStore(owner, sessionId, data -> {
-      var storedSession = readMapValue(data.get("session"));
-      var nextVersion = Math.max(sessionVersion(storedSession),
-        nullToZero(longValue(data.get("tombstoneVersion")))) + 1;
-      data.remove("session");
-      data.put("_recordId", sessionId);
-      data.put("tombstoneVersion", String.valueOf(nextVersion));
-      data.put("deletedAt", String.valueOf(System.currentTimeMillis()));
-    }).then();
+    return updateSessionStore(owner, sessionId, data -> markSessionDeleted(data, sessionId)).then();
+  }
+
+  private void markSessionDeleted(Map<String, String> data, String sessionId) {
+    var nextVersion = Math.max(sessionVersion(readMapValue(data.get("session"))),
+      nullToZero(longValue(data.get("tombstoneVersion")))) + 1;
+    data.remove("session");
+    data.put("_recordId", sessionId);
+    data.put("tombstoneVersion", String.valueOf(nextVersion));
+    data.put("deletedAt", String.valueOf(System.currentTimeMillis()));
   }
 
   private long sessionVersion(Map<String, Object> session) {
@@ -2267,12 +2320,22 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           .filter(entry -> entry.getKey().startsWith(SESSION_KEY_PREFIX))
           .map(entry -> readMapValue(entry.getValue()))
           .collect(Collectors.toList())),
-        sessionStoreSessions(owner).collectList()
+        storage.list(owner, SESSION).collectList()
       )
       .map(tuple -> {
         var sessions = new LinkedHashMap<String, Map<String, Object>>();
         tuple.getT1().forEach(session -> sessions.put(stringValue(session.get("id")), session));
-        tuple.getT2().forEach(session -> sessions.put(stringValue(session.get("id")), session));
+        var deleted = new java.util.HashSet<String>();
+        for (var record : tuple.getT2()) {
+          if (isSessionTombstoned(record.getData())) {
+            deleted.add(storage.tombstoneId(owner, record));
+          } else {
+            var session = readMapValue(record.getData().get("session"));
+            var id = stringValue(session.get("id"));
+            if (!id.isBlank()) sessions.put(id, session);
+          }
+        }
+        deleted.forEach(sessions::remove);
         return sessions.values().stream()
           .sorted((left, right) -> Long.compare(
             nullToZero(longValue(right.get("updatedAt"))),
@@ -2342,75 +2405,73 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         return settleJob(owner, stringValue(job.get("id")), item);
       })
       .then(Mono.fromRunnable(() -> {
-        usageStates.remove(owner);
         jobEvents.completeMatching(key -> key.startsWith(owner.namespace() + "/"));
       }));
   }
 
-  Mono<Integer> deleteOwnedConfigMaps(Account owner, String kind) {
-    return storage.list(owner, kind)
-      .concatMap(item -> client.delete(item).thenReturn(1))
-      .reduce(0, Integer::sum);
+  Flux<ConfigMap> deleteOwnedConfigMaps(Account owner, String kind) {
+    var guard = SESSION.equals(kind) ? storage.mayHaveSessionCopies(owner) : Mono.just(false);
+    return guard.flatMapMany(keepMarkers -> storage.list(owner, kind).concatMap(item -> {
+      if (!keepMarkers) return client.delete(item).thenReturn(item);
+      // The store step failed or was skipped. Do not expose a stale copy when an
+      // administrator later verifies the store or before the next deletion retry.
+      if (isSessionTombstoned(item.getData())) return Mono.empty();
+      var data = new LinkedHashMap<>(item.getData());
+      markSessionDeleted(data, stringValue(readMapValue(data.get("session")).get("id")));
+      var marker = new ConfigMap();
+      marker.setMetadata(item.getMetadata());
+      marker.setData(data);
+      return client.update(marker).thenReturn(item);
+    }));
   }
 
-  private Mono<Map<String, Object>> deletionStep(String resource, Mono<Integer> deletion) {
-    return deletion
-      .<Map<String, Object>>map(count -> {
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("resource", resource);
-        result.put("success", true);
-        result.put("deleted", count);
-        return result;
-      })
-      .onErrorResume(error -> {
-        var result = new LinkedHashMap<String, Object>();
-        result.put("resource", resource);
-        result.put("success", false);
-        result.put("deleted", 0);
-        result.put("errorType", error.getClass().getSimpleName());
-        result.put("error", error instanceof ResponseStatusException status
-          ? limitString(status.getReason(), 500) : "暂时无法完成该步骤，请稍后重试。");
-        return Mono.just(result);
-      });
+  private Mono<Map<String, Object>> deletionStep(String resource, Map<String, Integer> totals,
+    Flux<Map<String, Integer>> deletions) {
+    return Mono.defer(() -> {
+      var counts = new LinkedHashMap<String, Integer>();
+      Map<String, Object> result = new LinkedHashMap<>();
+      result.put("resource", resource);
+      result.put("success", true);
+      // Only count acknowledged writes, including those before a later failure.
+      return deletions.doOnNext(removed -> removed.forEach((key, n) -> counts.merge(key, n, Integer::sum)))
+        .onErrorResume(error -> {
+          result.put("success", false);
+          result.put("errorType", error.getClass().getSimpleName());
+          result.put("error", error instanceof ResponseStatusException status
+            ? limitString(status.getReason(), 500) : "暂时无法完成该步骤，请稍后重试。");
+          return Flux.empty();
+        })
+        .then(Mono.fromSupplier(() -> {
+          counts.forEach((key, n) -> totals.merge(key, n, Integer::sum));
+          result.put("deleted", counts.values().stream().mapToInt(Integer::intValue).sum());
+          result.put("deletedByResource", counts);
+          return result;
+        }));
+    });
   }
 
-  private int deletedCount(List<Map<String, Object>> steps, String resource) {
-    return steps.stream()
-      .filter(step -> resource.equals(step.get("resource")))
-      .mapToInt(step -> intValue(step.get("deleted")) == null ? 0 : intValue(step.get("deleted")))
-      .sum();
-  }
-
-  private Mono<Integer> deleteOwnedLogMaps(Account owner, boolean deleteAuditLogs) {
-    if (!deleteAuditLogs) {
-      return Mono.just(0);
-    }
-    return deleteOwnedConfigMaps(owner, LOG);
-  }
-
-  private Mono<Integer> clearOwnStore(Account owner, boolean deleteAuditLogs) {
+  private Flux<Map<String, Integer>> clearOwnStore(Account owner, boolean deleteAuditLogs) {
     return storage.list(owner, STORE)
       .concatMap(configMap -> {
-        var data = configMap.getData() == null
-          ? new LinkedHashMap<String, String>()
-          : new LinkedHashMap<>(configMap.getData());
-        var legacyLogCount = (int) data.keySet().stream()
-          .filter(key -> key.startsWith(LOG_KEY_PREFIX))
-          .count();
-        if (deleteAuditLogs) {
-          return client.delete(configMap).thenReturn(legacyLogCount);
-        }
-        data.entrySet().removeIf(entry -> !entry.getKey().startsWith(LOG_KEY_PREFIX) && !entry.getKey().startsWith("_"));
+        var data = new LinkedHashMap<>(configMap.getData());
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        data.keySet().removeIf(key -> {
+          if (key.startsWith("_") || (!deleteAuditLogs && key.startsWith(LOG_KEY_PREFIX))) return false;
+          String resource;
+          if (key.startsWith(SESSION_KEY_PREFIX)) resource = "sessions";
+          else if (key.startsWith(LOG_KEY_PREFIX)) resource = "auditLogs";
+          else if (key.startsWith(IMAGE_KEY_PREFIX)) resource = "imageCaches";
+          else if (key.startsWith(JOB_KEY_PREFIX)) resource = "jobs";
+          else if (key.equals(SETTINGS_KEY)) resource = "settings";
+          else resource = "other";
+          counts.merge(resource, 1, Integer::sum);
+          return true;
+        });
+        if (deleteAuditLogs) return client.delete(configMap).thenReturn(counts);
+        if (counts.isEmpty()) return Mono.empty();
         configMap.setData(data);
-        return client.update(configMap).thenReturn(0);
-      })
-      .reduce(0, Integer::sum);
-  }
-
-  private Flux<Map<String, Object>> sessionStoreSessions(Account owner) {
-    return storage.list(owner, SESSION)
-      .map(configMap -> readMapValue(configMap.getData() == null ? null : configMap.getData().get("session")))
-      .filter(session -> !stringValue(session.get("id")).isBlank());
+        return client.update(configMap).thenReturn(counts);
+      });
   }
 
   private String instanceStoreName(String checkedInstanceId) {
@@ -2434,10 +2495,15 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   }
 
   private Mono<List<Map<String, Object>>> logsFor(Account owner) {
-    return logFluxFor(owner)
-      .sort((left, right) -> Long.compare(nullToZero(longValue(right.get("time"))), nullToZero(longValue(left.get("time")))))
-      .take(300)
-      .collectList();
+    return newest(logFluxFor(owner), 300, item -> nullToZero(longValue(item.get("time"))));
+  }
+
+  private <T> Mono<List<T>> newest(Flux<T> source, int limit, java.util.function.ToLongFunction<T> time) {
+    var order = Comparator.comparingLong(time);
+    return source.collect(() -> new java.util.PriorityQueue<T>(limit, order), (queue, item) -> {
+      queue.add(item);
+      if (queue.size() > limit) queue.remove();
+    }).map(queue -> queue.stream().sorted(order.reversed()).toList());
   }
 
   private Flux<Map<String, Object>> logFluxFor(Account owner) {
@@ -2453,10 +2519,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
 
   private Mono<Integer> currentDailyUsage(Account owner, String day) {
     return storage.fetch(owner, USAGE, day)
-      .map(configMap -> {
-        var tokens = intValue(configMap.getData() == null ? null : configMap.getData().get("tokens"));
-        return tokens == null ? 0 : tokens;
-      })
+      .map(configMap -> usage.tokens(configMap.getData()))
       .switchIfEmpty(sumDailyTokensFromLogs(owner, day));
   }
 
@@ -2468,8 +2531,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         var time = nullToZero(longValue(log.get("time")));
         return time >= start && time < end;
       })
-      .map(log -> intValue(log.get("totalTokens")) == null ? 0 : intValue(log.get("totalTokens")))
-      .reduce(0, Integer::sum);
+      .map(log -> tokenValue(log.get("totalTokens"), 0))
+      .reduce(0, this::saturatedTokenSum);
   }
 
   private Mono<ConfigMap> updateUsageRecord(Account owner, String day, Consumer<Map<String, String>> mutator) {
@@ -2483,15 +2546,6 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     });
   }
 
-  private Mono<List<Map<String, Object>>> legacyLogsFor(Account owner) {
-    return fetchStore(owner)
-      .map(store -> store.getData().entrySet().stream()
-        .filter(entry -> entry.getKey().startsWith(LOG_KEY_PREFIX))
-        .map(entry -> readMapValue(entry.getValue()))
-        .sorted((left, right) -> Long.compare(nullToZero(longValue(right.get("time"))), nullToZero(longValue(left.get("time")))))
-        .limit(300)
-        .collect(Collectors.toList()));
-  }
 
   private Mono<Map<String, Object>> settingsFor(Account owner) {
     return Mono.zip(fetchStore(owner), globalSettings())
@@ -2604,7 +2658,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     }
   }
 
-  private Mono<UsageReservation> reserveUsage(Account owner, Map<String, Object> globalSettings, Integer promptTokens,
+  Mono<UsageReservation> reserveUsage(Account owner, Map<String, Object> globalSettings, Integer promptTokens,
     int maxOutputTokens, String jobId) {
     var maxConcurrent = clampInt(globalSettings.get("maxConcurrentJobs"), 1, 20, 2);
     var perMinute = clampInt(globalSettings.get("requestsPerMinute"), 1, 300, 12);
@@ -2614,92 +2668,32 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     var now = System.currentTimeMillis();
     var day = dayKey(now);
     var reservation = new UsageReservation(owner, day, prompt, reserved, jobId);
-    return currentDailyUsage(owner, day).flatMap(consumed -> updateUsageRecord(owner, day, data -> {
-      var recordedTokens = intValue(data.get("tokens"));
-      if ((recordedTokens == null || recordedTokens == 0) && consumed > 0) {
-        data.put("tokens", String.valueOf(consumed));
-      }
-      var requestTimes = readLongList(data.get("requestTimes"));
-      var minuteStart = now - 60_000L;
-      requestTimes = requestTimes.stream().filter(time -> time >= minuteStart).collect(Collectors.toCollection(ArrayList::new));
-      var reservations = readMapValue(data.get("reservations"));
-      reservations.entrySet().removeIf(entry -> {
-        var item = castMapValue(entry.getValue());
-        return now - nullToZero(longValue(item.get("createdAt"))) > Duration.ofHours(6).toMillis();
-      });
-      var running = reservations.size();
-      var reservedTokens = reservations.values().stream()
-        .map(this::castMapValue)
-        .mapToInt(item -> intValue(item.get("tokens")) == null ? 0 : intValue(item.get("tokens")))
-        .sum();
-      try {
-        QuotaPolicy.validate(
-          new QuotaPolicy.Snapshot(running, requestTimes.size(), Math.max(consumed, tokenValue(recordedTokens, 0)), reservedTokens, reserved),
-          new QuotaPolicy.Limits(maxConcurrent, perMinute, dailyLimit));
-      } catch (QuotaPolicy.Exceeded exceeded) {
-        throw tooManyRequests(exceeded.getMessage());
-      }
-      var item = new LinkedHashMap<String, Object>();
-      item.put("tokens", reserved);
-      item.put("createdAt", now);
-      item.put("instanceId", instanceId);
-      reservations.put(safeName("job", jobId), item);
-      requestTimes.add(now);
-      data.put("owner", owner.name());
-      data.put("day", day);
-      data.put("requestTimes", writeJsonValue(requestTimes));
-      data.put("reservations", writeMapValue(reservations));
-      data.put("updatedAt", String.valueOf(now));
-    }).thenReturn(reservation).doOnSuccess(ignored -> {
-      var state = usageStates.computeIfAbsent(owner, unusedOwner -> new UserUsageState());
-      synchronized (state) {
-        if (!day.equals(state.day)) {
-          state.day = day;
-          state.reservedTokens = 0;
-          state.requestTimes.clear();
-        }
-        var minuteStart = now - 60_000L;
-        while (!state.requestTimes.isEmpty() && state.requestTimes.peekFirst() < minuteStart) {
-          state.requestTimes.removeFirst();
-        }
-        state.running++;
-        state.reservedTokens = saturatedTokenSum(state.reservedTokens, reserved);
-        state.requestTimes.addLast(now);
-      }
-    }));
+    var limits = new QuotaPolicy.Limits(maxConcurrent, perMinute, dailyLimit);
+    return currentDailyUsage(owner, day).flatMap(consumed -> updateUsageRecord(owner, day,
+      data -> usage.reserve(data, limits, consumed, reserved, now, jobId, instanceId))
+      .thenReturn(reservation));
   }
 
-  private Mono<Void> releaseUsageReservation(UsageReservation reservation) {
-    if (reservation == null) {
-      return Mono.empty();
-    }
-    var state = usageStates.get(reservation.owner);
-    if (state == null) {
-      return releasePersistentUsageReservation(reservation);
-    }
-    synchronized (state) {
-      if (state.running > 0) {
-        state.running--;
-      }
-      if (reservation.day.equals(state.day)) {
-        state.reservedTokens = Math.max(0, state.reservedTokens - reservation.reservedTokens);
-      }
-    }
-    return releasePersistentUsageReservation(reservation);
-  }
-
-  private Mono<Void> releasePersistentUsageReservation(UsageReservation reservation) {
+  Mono<Void> releaseUsageReservation(UsageReservation reservation) {
     return storage.fetch(reservation.owner, USAGE, reservation.day)
       .flatMap(configMap -> {
         var data = configMap.getData() == null
           ? new LinkedHashMap<String, String>()
           : new LinkedHashMap<>(configMap.getData());
-        var reservations = readMapValue(data.get("reservations"));
-        if (reservations.remove(safeName("job", reservation.jobId)) == null) return Mono.empty();
-        data.put("reservations", writeMapValue(reservations));
-        data.put("updatedAt", String.valueOf(System.currentTimeMillis()));
-        configMap.setData(data);
-        return client.update(configMap);
+        var id = reservation.jobId;
+        if ("{}".equals(data.getOrDefault("reservations", "{}"))) return Mono.empty();
+        // A failed usage write must free concurrency, but keep the actual token cost
+        // reserved. The versioned usage write races safely with applyJobUsage.
+        return storage.fetch(reservation.owner, JOB, id)
+          .filter(job -> job.getData().containsKey("_pendingAudit") && !data.containsKey("_applied-" + id))
+          .map(job -> tokenValue(readMapValue(job.getData().get("_pendingAudit")).get("totalTokens"),
+            reservation.reservedTokens))
+          .defaultIfEmpty(0)
+          .flatMap(cost -> {
+            if (!usage.release(data, id, cost)) return Mono.empty();
+            configMap.setData(data);
+            return client.update(configMap);
+          });
       })
       .retryWhen(Retry.backoff(6, Duration.ofMillis(50)).filter(this::isOptimisticLockConflict))
       .then()
@@ -2743,9 +2737,6 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       .then();
   }
 
-  private ResponseStatusException tooManyRequests(String message) {
-    return new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, message);
-  }
 
   private String nextJobId() {
     return safeName("job", "job-" + UUID.randomUUID());
@@ -2759,11 +2750,14 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     return operation;
   }
 
-  private Map<String, Object> normalizeSessionSnapshot(String sessionId, String owner, Map<String, Object> body,
+  Map<String, Object> normalizeSessionSnapshot(String sessionId, String owner, Map<String, Object> body,
     long maxImageBytes) {
+    var messages = listOfMaps(body.get("messages"));
+    if (messages.size() > MAX_MESSAGES_PER_SESSION) {
+      throw badRequest("单个会话中的消息数量超过限制，请新建会话后重试。");
+    }
     var session = sessionFromMap(sessionId, owner, body);
-    var savedMessages = listOfMaps(body.get("messages")).stream()
-      .limit(MAX_MESSAGES_PER_SESSION)
+    var savedMessages = messages.stream()
       .map(message -> messageToMap(messageFromMap(sessionId, owner, message, maxImageBytes)))
       .collect(Collectors.toList());
     var snapshot = sessionToMap(session, savedMessages);
@@ -2875,24 +2869,6 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       throw new IllegalStateException("生成图片的数据超过管理员配置的大小上限。");
     }
     return text;
-  }
-
-  private void mergeImages(Map<String, Object> state, List<String> images) {
-    mergeImages(state, images, HARD_MAX_IMAGE_BYTES);
-  }
-
-  private void mergeImages(Map<String, Object> state, List<String> images, long maxImageBytes) {
-    if (images.isEmpty()) {
-      return;
-    }
-    var merged = new ArrayList<>(listOfStrings(state.get("images")));
-    images.forEach(image -> {
-      var reference = normalizeGeneratedImageReference(image, maxImageBytes);
-      if (!reference.isBlank()) {
-        merged.add(reference);
-      }
-    });
-    state.put("images", merged.stream().filter(item -> !item.isBlank()).distinct().limit(MAX_IMAGES_PER_MESSAGE).collect(Collectors.toList()));
   }
 
   private Object firstNonBlank(Object... values) {
@@ -3243,24 +3219,6 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     }
   }
 
-  private List<Long> readLongList(String value) {
-    try {
-      if (value == null || value.isBlank()) {
-        return new ArrayList<>();
-      }
-      return objectMapper.convertValue(objectMapper.readValue(value, List.class), new TypeReference<List<Long>>() {});
-    } catch (Exception e) {
-      return new ArrayList<>();
-    }
-  }
-
-  private String writeJsonValue(Object value) {
-    try {
-      return objectMapper.writeValueAsString(value);
-    } catch (Exception e) {
-      throw badRequest("数据序列化失败，无法保存。");
-    }
-  }
 
   private String writeMapValue(Map<String, Object> value) {
     try {

@@ -8,12 +8,14 @@
   const sessionTargetApi = window.HaloAiSessionTarget;
   const sessionVersionApi = window.HaloAiSessionVersion;
   const jobStatusApi = window.HaloAiJobStatus;
-  const ownerCache = window.HaloAiOwnerCache?.createOwnerCache(localStorage, "halo-ai-console-v2");
+  const createOwnerCache = window.HaloAiOwnerCache?.createOwnerCache;
   const HISTORY_WARNING = "部分旧数据缺少账号归属证明，已保留但暂不显示。请联系管理员核验。";
 
-  if (!sessionTargetApi || !sessionVersionApi || !jobStatusApi || !ownerCache) {
+  if (!sessionTargetApi || !sessionVersionApi || !jobStatusApi || !createOwnerCache
+    || !window.HaloAiPersonalData || !window.HaloAiAccountClient) {
     throw new Error("Halo AI Console 前端状态模块未正确打包。");
   }
+  const { EXPORT_LIMITS, exportNotice, deletionResult } = window.HaloAiPersonalData;
 
   const API = "/apis/console.api.aifoundation.halo.run/v1alpha1";
   const CHAT_API = "/apis/console.api.halo-ai-console.halo.run/v1alpha1";
@@ -27,40 +29,24 @@
   const EMPTY_TITLE = "新的聊天";
   const SUPPORTED_IMAGE_ACCEPT = "image/png,image/jpeg,.png,.jpg,.jpeg";
   const MAX_UPLOAD_IMAGES = 8;
-  let cacheOwner = "";
-  let cacheCapabilities = { canViewAllLogs: false };
+  const accounts = window.HaloAiAccountClient.createAccountClient(axios, CHAT_API, createOwnerCache);
+  const { resetViews, resetAccount } = accounts;
 
   function readCache(key) {
-    return ownerCache.read(key);
+    return accounts.current?.cache.read(key) ?? null;
   }
 
   function writeCache(key, value) {
-    ownerCache.write(key, value);
+    return accounts.current?.cache.write(key, value) ?? false;
   }
 
   function removeCache(key) {
-    ownerCache.remove(key);
+    return accounts.current?.cache.remove(key) ?? false;
   }
 
-  function clearOwnerCache() {
+  function clearOwnerCache(account) {
     [STORE_KEY, SELECTED_KEY, SETTINGS_KEY, LOG_KEY, PENDING_SESSION_KEY, SIDEBAR_KEY, MIGRATION_DISMISSED_KEY]
-      .forEach(removeCache);
-  }
-
-  async function activateOwnerCache() {
-    const { data } = await axios.get(`${CHAT_API}/me/identity`);
-    const owner = String(data?.owner || "").trim();
-    if (!owner) throw new Error("无法确认当前登录用户，已停止读取本地聊天缓存。");
-    const accountKey = String(data?.accountKey || "");
-    if (!accountKey) throw new Error("账号校验信息缺失，请刷新插件后重试。");
-    const activated = ownerCache.setOwner(accountKey);
-    cacheOwner = activated.owner;
-    cacheCapabilities = { canViewAllLogs: Boolean(data?.canViewAllLogs), canViewAudit: Boolean(data?.canViewAudit) };
-    return { owner, changed: activated.changed, ...cacheCapabilities };
-  }
-
-  function isAuthenticationFailure(cause) {
-    return Number(cause?.response?.status) === 401;
+      .forEach(account.cache.remove);
   }
 
   function uid(prefix) {
@@ -569,19 +555,20 @@
     writeCache(SETTINGS_KEY, JSON.stringify(settings));
   }
 
-  async function loadSettingsFromDb() {
-    const account = cacheOwner;
-    const { data } = await axios.get(`${CHAT_API}/settings`);
-    if (!account || account !== cacheOwner) throw new Error("账号已变化，请刷新页面。");
-    const settings = { ...loadSettings(), ...(data || {}) };
+  async function loadSettingsFromDb(account) {
+    const { data } = await account.get("/settings");
+    if (account !== accounts.current) throw new Error("账号已变化，请刷新页面。");
+    if (!data || typeof data !== "object" || Array.isArray(data) || !Object.keys(data).length) {
+      throw new Error("设置响应无效，请重试。");
+    }
+    const settings = { ...defaultPersonalSettings(), ...data };
     saveSettings(settings);
     return settings;
   }
 
-  async function saveSettingsToDb(settings) {
-    const account = cacheOwner;
-    const { data } = await axios.put(`${CHAT_API}/settings`, settings);
-    if (!account || account !== cacheOwner) throw new Error("账号已变化，请刷新页面。");
+  async function saveSettingsToDb(account, settings) {
+    const { data } = await account.put("/settings", settings);
+    if (account !== accounts.current) throw new Error("账号已变化，请刷新页面。");
     const saved = { ...loadSettings(), ...(data || settings) };
     saveSettings(saved);
     return saved;
@@ -625,10 +612,11 @@
       const parsed = JSON.parse(readCache(PENDING_SESSION_KEY) || "{}");
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
       return Object.fromEntries(Object.entries(parsed)
-        .filter(([id, value]) => id && value && (typeof value.token === "string" || Number.isFinite(Number(value.revision))))
+        .filter(([id, value]) => id && value && (!value.owner || value.owner === accounts.current?.key)
+          && (typeof value.token === "string" || Number.isFinite(Number(value.revision))))
         .map(([id, value]) => [id, {
           token: typeof value.token === "string" && value.token ? value.token : `legacy-${id}-${Number(value.revision) || 0}`,
-          owner: typeof value.owner === "string" && value.owner ? value.owner : cacheOwner,
+          owner: typeof value.owner === "string" && value.owner ? value.owner : accounts.current?.key,
           updatedAt: Math.max(0, Number(value.updatedAt) || 0),
           base: value.base && typeof value.base === "object" && !Array.isArray(value.base) ? value.base : null,
           draft: value.draft && typeof value.draft === "object" && !Array.isArray(value.draft) ? value.draft : null,
@@ -641,8 +629,9 @@
   }
 
   function savePendingSessionSyncs(pending) {
-    if (Object.keys(pending).length) writeCache(PENDING_SESSION_KEY, JSON.stringify(pending));
-    else removeCache(PENDING_SESSION_KEY);
+    return Object.keys(pending).length
+      ? writeCache(PENDING_SESSION_KEY, JSON.stringify(pending))
+      : removeCache(PENDING_SESSION_KEY);
   }
 
   function normalizeOption(item) {
@@ -881,18 +870,6 @@
     return labels[String(tag || "").toLowerCase()] || tag;
   }
 
-  function resourceLabel(resource) {
-    const labels = {
-      sessions: "会话",
-      jobs: "Job",
-      usage: "用量记录",
-      auditLogs: "审计日志",
-      unverified: "历史数据核验",
-      personalStore: "个人设置与缓存",
-    };
-    return labels[resource] || resource || "未知资源";
-  }
-
   function clientLabel(value) {
     return String(value || "") === "Other" ? "其他" : (value || "-");
   }
@@ -918,8 +895,8 @@
     return found || 128000;
   }
 
-  function downloadText(filename, text) {
-    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+  function downloadText(filename, text, type = "text/markdown;charset=utf-8") {
+    const blob = new Blob([text], { type });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -928,9 +905,9 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function generateText(model, messages, maxOutputTokens, operation = "utility") {
-    const { data } = await axios.post(
-      `${CHAT_API}/models/${encodeURIComponent(model)}/generate-text`,
+  async function generateText(account, model, messages, maxOutputTokens, operation = "utility") {
+    const { data } = await account.post(
+      `/models/${encodeURIComponent(model)}/generate-text`,
       { messages, maxOutputTokens, operation }
     );
     return data || {};
@@ -987,6 +964,8 @@
       const serverSessionSnapshots = new Map();
       const syncConflicts = ref({});
       let lastAutoCompressionAt = 0;
+      let chatAccount = null;
+      const ownsChat = (account) => !!account && account === chatAccount && account === accounts.current;
 
       const current = computed(() => sessions.value.find((item) => item.id === selectedId.value) || sessions.value[0]);
       const currentActiveJobs = computed(() => activeJobsBySession.value[current.value?.id] || []);
@@ -1067,6 +1046,7 @@
       ]);
 
       function allowSessionWrite(sessionId, notify = true) {
+        if (!ownsChat(chatAccount)) return false;
         if (sessionId && syncConflicts.value[sessionId]) {
           if (notify) error.value = "该会话存在未处理的同步冲突。请先另存或放弃本地草稿。";
           return false;
@@ -1075,13 +1055,15 @@
       }
 
       function sessionTarget(session = current.value) {
-        return sessionTargetApi.createSessionTarget(session, cacheOwner);
+        const target = sessionTargetApi.createSessionTarget(session, chatAccount?.key);
+        return target && Object.freeze({ ...target, account: chatAccount });
       }
 
       function resolveSessionTarget(target, notify = true) {
+        if (!ownsChat(target?.account)) return null;
         const blockedSessionIds = new Set(Object.keys(syncConflicts.value));
         const result = sessionTargetApi.resolveSessionTarget(target, {
-          owner: cacheOwner,
+          owner: chatAccount.key,
           sessions: sessions.value,
           deletedSessionIds,
           blockedSessionIds,
@@ -1112,6 +1094,7 @@
       }
 
       function persistLocalOnly() {
+        if (!ownsChat(chatAccount)) return false;
         if (current.value && !allowSessionWrite(current.value.id, false)) return false;
         saveSessions(sessions.value);
         writeCache(SELECTED_KEY, selectedId.value);
@@ -1130,6 +1113,7 @@
       }
 
       function toggleSidebar() {
+        if (!ownsChat(chatAccount)) return;
         sidebarCollapsed.value = !sidebarCollapsed.value;
         writeCache(SIDEBAR_KEY, sidebarCollapsed.value ? "true" : "false");
       }
@@ -1166,13 +1150,14 @@
       }
 
       async function summarizeCompressionChunks(model, messages, operation, outputTokens) {
+        const account = chatAccount;
         const summaries = [];
         const chunks = compressionChunks(messages);
         const summaryInstruction = operation === "conversation-summary"
           ? "请给下面这段对话生成结构化摘要，包含：目标、已确认事实、关键结论、待办/未解决问题。不要编造，也不要包含思考过程。"
           : "请压缩以下对话，保留目标、已确认事实、关键约束和未完成事项。不要包含思考过程，不要编造。";
         for (let index = 0; index < chunks.length; index += 1) {
-          const result = await generateText(model, [{
+          const result = await generateText(account, model, [{
             id: uid("compress-user"),
             role: "user",
             parts: [{
@@ -1186,7 +1171,7 @@
           summaries.push(summary);
         }
         if (summaries.length === 1) return summaries[0];
-        const result = await generateText(model, [{
+        const result = await generateText(account, model, [{
           id: uid("compress-merge-user"),
           role: "user",
           parts: [{
@@ -1232,9 +1217,9 @@
           persistSession(targetSession);
           scrollTargetIfVisible(target);
         } catch (err) {
-          error.value = err?.message || "上下文压缩失败。";
+          if (ownsChat(target.account)) error.value = err?.message || "上下文压缩失败。";
         } finally {
-          contextCompressing.value = false;
+          if (ownsChat(target.account)) contextCompressing.value = false;
         }
       }
 
@@ -1259,9 +1244,9 @@
             persistSession(targetSession);
           }
         } catch (cause) {
-          error.value = cause?.message || "自动上下文压缩失败，原始消息仍已保留。";
+          if (ownsChat(target.account)) error.value = cause?.message || "自动上下文压缩失败，原始消息仍已保留。";
         } finally {
-          contextCompressing.value = false;
+          if (ownsChat(target.account)) contextCompressing.value = false;
         }
       }
 
@@ -1285,10 +1270,10 @@
       }
 
       async function loadDbSessions() {
+        const account = chatAccount;
         try {
-          const account = cacheOwner;
-          const { data } = await axios.get(`${CHAT_API}/sessions-with-messages`);
-          if (!account || account !== cacheOwner) return;
+          const { data } = await account.get("/sessions-with-messages");
+          if (!ownsChat(account)) return;
           if (Array.isArray(data)) {
             const pendingSyncs = loadPendingSessionSyncs();
             const restoredConflicts = Object.fromEntries(Object.entries(pendingSyncs)
@@ -1302,15 +1287,18 @@
               syncConflicts.value = { ...syncConflicts.value, ...restoredConflicts };
               if (!error.value) error.value = "存在未处理的会话同步冲突。请选择另存或放弃相应本地草稿。";
             }
-            const pendingIds = new Set(Object.keys(pendingSyncs));
             const localSessions = sessions.value.map(normalizeSession);
             const cachedSessionsById = new Map(localSessions.map((session) => [session.id, session]));
             const localPendingSessions = Object.entries(pendingSyncs)
-              .filter(([sessionId]) => pendingIds.has(sessionId) && !deletedSessionIds.has(sessionId))
-              .map(([sessionId, pending]) => pending.conflicted && pending.draft
+              .filter(([sessionId, pending]) => pending.owner === account.key && !deletedSessionIds.has(sessionId))
+              .map(([sessionId, pending]) => pending.draft?.id === sessionId
                 ? normalizeSession(pending.draft)
                 : cachedSessionsById.get(sessionId))
               .filter(Boolean);
+            // Older pending entries used the recent-session cache as the only draft copy.
+            for (const local of localPendingSessions) {
+              pendingSyncs[local.id].draft ||= cloneSessionSnapshot(local);
+            }
             const serverSessions = data.map(normalizeSession);
             serverSessionSnapshots.clear();
             serverSessions.forEach((session) => serverSessionSnapshots.set(session.id, cloneSessionSnapshot(session)));
@@ -1345,7 +1333,7 @@
                   setSyncConflict(session.id, pending, local, result.conflicts);
                 } else {
                   pending.base = cloneSessionSnapshot(session);
-                  pending.draft = null;
+                  pending.draft = cloneSessionSnapshot(result.session);
                   pending.details = [];
                   pending.conflicted = false;
                   clearSyncConflict(session.id);
@@ -1384,22 +1372,28 @@
             savePendingSessionSyncs(pendingSyncs);
             for (const [sessionId, pending] of Object.entries(pendingSyncs)) {
               const local = sessions.value.find((session) => session.id === sessionId);
-              if (local && !pending.conflicted && !deletedSessionIds.has(sessionId)) {
+              if (local && pending.draft && !pending.conflicted && !deletedSessionIds.has(sessionId)) {
                 void saveSessionToDb(JSON.parse(JSON.stringify(local)), pending.token, pending.owner);
               }
             }
           }
           dbReady.value = true;
-        } catch (_) {
+        } catch (cause) {
+          if (!ownsChat(account)) return;
           dbReady.value = false;
+          error.value = cause?.response?.data?.detail || "暂时无法加载会话，请检查网络后刷新。";
         }
       }
 
       async function loadDbSettings() {
+        const account = chatAccount;
         try {
-          settings.value = await loadSettingsFromDb();
+          const loaded = await loadSettingsFromDb(account);
+          if (!ownsChat(account)) return;
+          settings.value = loaded;
           visibleMessageCount.value = Number(settings.value.lazyBatchSize) || 60;
         } catch (cause) {
+          if (!ownsChat(account)) return;
           error.value = cause?.response?.data?.detail || cause?.message || "无法读取个人设置。";
         }
       }
@@ -1413,9 +1407,11 @@
       }
 
       async function migrateLegacyStorageIfNeeded() {
+        const account = chatAccount;
         if (readCache(MIGRATION_DISMISSED_KEY) === "true") return;
         try {
-          const { data } = await axios.get(`${CHAT_API}/migration/legacy/status`);
+          const { data } = await account.get("/migration/legacy/status");
+          if (!ownsChat(account)) return;
           const total = Number(data?.total || 0);
           if (!total) return;
           const ok = window.confirm(`检测到 ${total} 条旧版 AI 聊天数据。是否迁移到新版按用户拆分的存储？迁移完成后会删除旧版对象，避免脏数据残留。`);
@@ -1423,123 +1419,96 @@
             writeCache(MIGRATION_DISMISSED_KEY, "true");
             return;
           }
-          const migrated = await axios.post(`${CHAT_API}/migration/legacy`);
+          const migrated = await account.post("/migration/legacy");
+          if (!ownsChat(account)) return;
           writeCache(MIGRATION_DISMISSED_KEY, "true");
           const warningCount = Array.isArray(migrated.data?.deleteWarnings) ? migrated.data.deleteWarnings.length : 0;
           error.value = `旧版数据迁移完成：会话 ${migrated.data?.sessions || 0}，日志 ${migrated.data?.callLogs || 0}，图片缓存 ${migrated.data?.imageCaches || 0}${warningCount ? `；有 ${warningCount} 项旧对象因 Halo 索引缺失未能删除` : ""}`;
           await loadDbSessions();
           scheduleScrollBottom();
         } catch (cause) {
+          if (!ownsChat(account)) return;
           error.value = cause?.response?.data?.detail
             || cause?.message
             || "旧数据迁移当前不可用。请在旧版插件环境中导出后再迁移。";
         }
       }
 
-      function queuePersistDb(session = current.value) {
-        if (!session || !allowSessionWrite(session.id, false)) return;
-        const snapshot = JSON.parse(JSON.stringify(session));
-        if (deletedSessionIds.has(snapshot.id)) return;
-        const owner = cacheOwner;
-        if (!owner) return;
-        const previousTimer = persistTimers.get(snapshot.id);
-        if (previousTimer) window.clearTimeout(previousTimer);
+      function preparePersist(session, saveDraft = true) {
+        if (!session || !allowSessionWrite(session.id, false) || deletedSessionIds.has(session.id)) return null;
         const pendingSyncs = loadPendingSessionSyncs();
-        const previousPending = pendingSyncs[snapshot.id];
-        if (previousPending?.conflicted) {
-          error.value = "该会话存在未处理的同步冲突。请先另存或放弃本地草稿。";
-          return;
-        }
-        const token = newSyncToken();
-        pendingSyncs[snapshot.id] = {
-          token,
-          owner,
-          updatedAt: Number(snapshot.updatedAt) || Date.now(),
-          base: previousPending?.base
-            || cloneSessionSnapshot(serverSessionSnapshots.get(snapshot.id))
-            || initialSessionBaseline(snapshot),
-          draft: null,
-          details: [],
-          conflicted: false,
-        };
-        clearSyncConflict(snapshot.id);
-        savePendingSessionSyncs(pendingSyncs);
-        scheduledPersists.set(snapshot.id, { snapshot, token, owner });
-        const timer = window.setTimeout(() => {
-          persistTimers.delete(snapshot.id);
-          const pending = scheduledPersists.get(snapshot.id);
-          scheduledPersists.delete(snapshot.id);
-          if (pending && !deletedSessionIds.has(snapshot.id)) {
-            void saveSessionToDb(pending.snapshot, pending.token, pending.owner);
-          }
-        }, 260);
-        persistTimers.set(snapshot.id, timer);
-      }
-
-      async function persistSessionNow(session = current.value) {
-        if (!session || !allowSessionWrite(session.id)) return false;
-        const snapshot = cloneSessionSnapshot(session);
-        const owner = cacheOwner;
-        if (!snapshot || !owner || deletedSessionIds.has(snapshot.id)) return false;
-        const timer = persistTimers.get(snapshot.id);
-        if (timer) window.clearTimeout(timer);
-        persistTimers.delete(snapshot.id);
-        scheduledPersists.delete(snapshot.id);
-        const pendingSyncs = loadPendingSessionSyncs();
-        const previous = pendingSyncs[snapshot.id];
+        const previous = pendingSyncs[session.id];
         if (previous?.conflicted) {
           error.value = "该会话存在未处理的同步冲突。请先另存或放弃本地草稿。";
-          return false;
+          return null;
         }
+        const timer = persistTimers.get(session.id);
+        if (timer) window.clearTimeout(timer);
+        persistTimers.delete(session.id);
+        const scheduled = scheduledPersists.get(session.id);
+        scheduledPersists.delete(session.id);
+        const owner = chatAccount.key;
+        const snapshot = cloneSessionSnapshot(session);
+        // A failed favorite toggle is rolled back, so never retry its optimistic value as a draft.
+        if (!saveDraft) return { owner, snapshot, token: scheduled?.token || newSyncToken() };
         const token = newSyncToken();
-        pendingSyncs[snapshot.id] = {
-          token,
-          owner,
+        pendingSyncs[session.id] = {
+          token, owner,
           updatedAt: Number(snapshot.updatedAt) || Date.now(),
-          base: previous?.base
-            || cloneSessionSnapshot(serverSessionSnapshots.get(snapshot.id))
+          base: previous?.base || cloneSessionSnapshot(serverSessionSnapshots.get(session.id))
             || initialSessionBaseline(snapshot),
-          draft: null,
+          draft: snapshot,
           details: [],
           conflicted: false,
         };
-        savePendingSessionSyncs(pendingSyncs);
-        return saveSessionToDb(snapshot, token, owner);
+        clearSyncConflict(session.id);
+        const cached = savePendingSessionSyncs(pendingSyncs);
+        return { owner, snapshot, token, cached };
+      }
+
+      function sendScheduledPersist(sessionId) {
+        persistTimers.delete(sessionId);
+        const item = scheduledPersists.get(sessionId);
+        scheduledPersists.delete(sessionId);
+        if (!item || !ownsChat(chatAccount)) return;
+        if (item.cached && loadPendingSessionSyncs()[sessionId]?.token !== item.token) return;
+        void saveSessionToDb(item.snapshot, item.token, item.owner);
+      }
+
+      function queuePersistDb(session = current.value) {
+        const item = preparePersist(session);
+        if (!item) return;
+        const id = item.snapshot.id;
+        scheduledPersists.set(id, item);
+        persistTimers.set(id, window.setTimeout(() => sendScheduledPersist(id), 260));
+      }
+
+      async function persistSessionNow(session = current.value, { saveDraft = true } = {}) {
+        const item = preparePersist(session, saveDraft);
+        if (!item) return false;
+        return saveSessionToDb(item.snapshot, item.token, item.owner);
       }
 
       function flushPendingPersist() {
-        persistTimers.forEach((timer) => window.clearTimeout(timer));
-        persistTimers.clear();
-        const scheduled = new Map(scheduledPersists);
-        scheduledPersists.clear();
-        const pendingSyncs = loadPendingSessionSyncs();
-        for (const [sessionId, pending] of Object.entries(pendingSyncs)) {
-          const item = scheduled.get(sessionId);
-          const local = item?.snapshot || sessions.value.find((session) => session.id === sessionId);
-          if (local && !pending.conflicted && !deletedSessionIds.has(sessionId)) {
-            void saveSessionToDb(JSON.parse(JSON.stringify(local)), pending.token, pending.owner);
-          }
+        // Other tabs own their own timers. Do not flush their edits using this tab's stale baseline.
+        for (const [sessionId, timer] of persistTimers) {
+          window.clearTimeout(timer);
+          sendScheduledPersist(sessionId);
         }
       }
 
       async function saveSessionToDb(session, token, expectedOwner) {
-        if (!session?.id || !token || !expectedOwner || expectedOwner !== cacheOwner || deletedSessionIds.has(session.id)) return false;
+        const account = chatAccount;
+        if (!session?.id || !token || !ownsChat(account) || expectedOwner !== account.key || deletedSessionIds.has(session.id)) return false;
         try {
           const liveSession = sessions.value.find((item) => item.id === session.id);
           const baseVersion = sessionVersionApi.baseVersion(liveSession, session);
-          const { data } = await axios.put(`${CHAT_API}/sessions/${encodeURIComponent(session.id)}/snapshot`, {
+          const { data } = await account.put(`/sessions/${encodeURIComponent(session.id)}/snapshot`, {
             ...session,
             _expectedOwner: expectedOwner,
             _baseVersion: baseVersion,
           });
-          if (expectedOwner !== cacheOwner || deletedSessionIds.has(session.id)) return;
-          const savedVersion = Math.max(0, Number(data?._version) || 0);
-          if (liveSession && savedVersion > Number(liveSession._version || 0)) {
-            liveSession._version = savedVersion;
-          }
-          if (data?.id) {
-            serverSessionSnapshots.set(data.id, cloneSessionSnapshot(normalizeSession(data)));
-          }
+          if (account !== accounts.current || deletedSessionIds.has(session.id)) return false;
           const pendingSyncs = loadPendingSessionSyncs();
           if (pendingSyncs[session.id]
             && pendingSyncs[session.id].owner === expectedOwner
@@ -1547,9 +1516,19 @@
             delete pendingSyncs[session.id];
             savePendingSessionSyncs(pendingSyncs);
           }
+          // The same login can acknowledge a flushed write after the view unmounted.
+          if (!ownsChat(account)) return true;
+          const savedVersion = Math.max(0, Number(data?._version) || 0);
+          if (liveSession && savedVersion > Number(liveSession._version || 0)) {
+            liveSession._version = savedVersion;
+          }
+          if (data?.id) {
+            serverSessionSnapshots.set(data.id, cloneSessionSnapshot(normalizeSession(data)));
+          }
           dbReady.value = true;
           return true;
         } catch (err) {
+          if (!ownsChat(account)) return false;
           dbReady.value = false;
           if (err?.response?.status === 409 && !deletedSessionIds.has(session.id)) {
             void loadDbSessions();
@@ -1648,9 +1627,11 @@
       }
 
       async function refreshModels() {
-        error.value = "";
+        const account = chatAccount;
+        if (!ownsChat(account)) return;
         try {
           const { data } = await axios.get(`${API}/model-options?enabled=true`);
+          if (!ownsChat(account)) return;
           const items = Array.isArray(data) ? data : data.items || [];
           models.value = items.map(normalizeOption).filter((item) => item.name);
           if (modelName.value !== "default" && !allowedModels.value.some((item) => item.name === modelName.value)) {
@@ -1659,11 +1640,13 @@
           if (!models.value.length) error.value = "AI Foundation 没有可用模型，请先配置并启用模型。";
           if (models.value.length && !allowedModels.value.length) error.value = "管理员没有允许当前用户使用任何模型，请检查插件设置。";
         } catch (_) {
+          if (!ownsChat(account)) return;
           error.value = "无法读取 AI Foundation 模型列表，请确认 AI Foundation 已安装、启用，并授予当前用户权限。";
         }
       }
 
       function newSession() {
+        if (!ownsChat(chatAccount)) return;
         const id = uid("chat");
         sessions.value.unshift({ id, title: EMPTY_TITLE, memory: "", createdAt: Date.now(), updatedAt: Date.now(), messages: [] });
         selectedId.value = id;
@@ -1678,11 +1661,13 @@
 
       function removeSession(id) {
         if (!allowSessionWrite(id)) return;
+        const account = chatAccount;
         deletedSessionIds.add(id);
         discardPendingPersist(id);
         clearSyncConflict(id);
         sessions.value = sessions.value.filter((item) => item.id !== id);
-        axios.delete(`${CHAT_API}/sessions/${encodeURIComponent(id)}`).catch(() => {
+        account.delete(`/sessions/${encodeURIComponent(id)}`).catch(() => {
+          if (!ownsChat(account)) return;
           deletedSessionIds.delete(id);
           void loadDbSessions();
         });
@@ -1737,6 +1722,7 @@
 
       async function addPickedFiles(fileList) {
         if (!current.value || !allowSessionWrite(current.value.id)) return;
+        const account = chatAccount;
         const allFiles = Array.from(fileList || []);
         const supported = allFiles.filter((file) => isTextLikeFile(file) || isSupportedImageFile(file));
         const unsupported = allFiles.filter((file) => !supported.includes(file));
@@ -1752,6 +1738,7 @@
           const bytes = Math.min(maxTextBytes, remainingBytes, Math.max(0, Number(file.size) || 0));
           if (!bytes) continue;
           const text = await file.slice(0, bytes).text();
+          if (!ownsChat(account)) return;
           const suffix = file.size > bytes ? "\n[文件内容已截断]" : "";
           snippets.push(`\n\n--- FILE: ${file.name} ---\n${text}${suffix}`);
           remainingBytes -= bytes;
@@ -1767,11 +1754,14 @@
         const maxBytes = Math.max(1, Number(settings.value.imageMaxSizeMb) || 8) * 1024 * 1024;
         const oversized = picked.find((file) => file.size > maxBytes);
         if (oversized) {
-          error.value = `Image ${oversized.name} exceeds ${Math.round(maxBytes / 1024 / 1024)} MB.`;
+          error.value = `图片“${oversized.name}”超过 ${Math.round(maxBytes / 1024 / 1024)} MiB，请压缩后重试。`;
           return;
         }
         const next = [];
-        for (const image of picked) next.push(await uploadImageToAttachment(image));
+        for (const image of picked) {
+          next.push(await uploadImageToAttachment(image, account));
+          if (!ownsChat(account)) return;
+        }
         files.value = [...files.value, ...next];
       }
 
@@ -1805,9 +1795,9 @@
           persistSession(targetSession);
           scrollTargetIfVisible(target);
         } catch (err) {
-          error.value = err?.message || "对话摘要失败。";
+          if (ownsChat(target.account)) error.value = err?.message || "对话摘要失败。";
         } finally {
-          contextCompressing.value = false;
+          if (ownsChat(target.account)) contextCompressing.value = false;
         }
       }
 
@@ -1823,12 +1813,10 @@
         return type === "image/png" || type === "image/jpeg" || /\.(png|jpe?g)$/i.test(name);
       }
 
-      async function uploadImageToAttachment(file) {
+      async function uploadImageToAttachment(file, account) {
         const form = new FormData();
         form.append("file", file, file.name);
-        const { data } = await axios.post(`${CHAT_API}/attachments/upload`, form, {
-          headers: { "Content-Type": "multipart/form-data" },
-        });
+        const { data } = await account.post("/attachments/upload", form, { "Content-Type": "multipart/form-data" });
         const spec = data?.spec || data?.attachment?.spec || data || {};
         const status = data?.status || data?.attachment?.status || {};
         const url = status.permalink || status.url || spec.permalink || spec.url || spec.externalLink || spec.displayName;
@@ -1847,9 +1835,11 @@
       }
 
       async function chooseFiles(event) {
+        const account = chatAccount;
         try {
           await addPickedFiles(event.target.files);
         } catch (err) {
+          if (!ownsChat(account)) return;
           error.value = err?.response?.data?.detail || err?.message || "图片上传失败，请检查文件后重试。";
         }
         event.target.value = "";
@@ -1866,12 +1856,14 @@
       }
 
       async function handleDrop(event) {
+        const account = chatAccount;
         event.preventDefault();
         dragActive.value = false;
         if (!current.value || !allowSessionWrite(current.value.id)) return;
         try {
           await addPickedFiles(event.dataTransfer?.files);
         } catch (err) {
+          if (!ownsChat(account)) return;
           error.value = err?.response?.data?.detail || err?.message || "图片上传失败，请检查文件后重试。";
         }
       }
@@ -1951,7 +1943,7 @@
         const model = selectedLanguageModel?.name;
         if (!model) return;
         try {
-          const result = await generateText(model, [{
+          const result = await generateText(target.account, model, [{
                 id: uid("title-user"),
                 role: "user",
                 parts: [{ type: "text", id: uid("title-text"), text: `请为下面这段对话生成一个不超过 12 个汉字的标题，只输出标题：\n${prompt}` }],
@@ -2089,12 +2081,13 @@
       async function pollChatJobLegacy(jobId, target, assistantId, controller = abortController.value) {
         let retryDelay = 800;
         for (;;) {
+          if (!ownsChat(target.account)) throw observerDetachedError();
           if (controller?.signal?.aborted) {
             throw controller.signal.reason || new DOMException("Aborted", "AbortError");
           }
           let job;
           try {
-            ({ data: job } = await axios.get(`${CHAT_API}/jobs/${encodeURIComponent(jobId)}`));
+            ({ data: job } = await target.account.get(`/jobs/${encodeURIComponent(jobId)}`));
             retryDelay = 800;
           } catch (cause) {
             if (!isRecoverableJobTransportError(cause)) throw cause;
@@ -2118,10 +2111,10 @@
       }
 
       async function pollChatJob(jobId, target, assistantId, controller = abortController.value) {
+        if (!ownsChat(target.account) || controller?.signal.aborted) throw observerDetachedError();
         if (!window.EventSource) return pollChatJobLegacy(jobId, target, assistantId, controller);
         return new Promise((resolve, reject) => {
           let settled = false;
-          let received = false;
           const source = new EventSource(`${CHAT_API}/jobs/${encodeURIComponent(jobId)}/events`);
           const cleanup = () => {
             source.close();
@@ -2136,7 +2129,7 @@
           const abortHandler = () => finish(reject,
             controller?.signal?.reason || new DOMException("Aborted", "AbortError"));
           const handleJob = (event) => {
-            received = true;
+            if (settled || !ownsChat(target.account)) return;
             let job;
             try {
               job = JSON.parse(event.data || "{}");
@@ -2157,12 +2150,9 @@
           source.addEventListener("job", handleJob);
           source.onerror = () => {
             if (settled) return;
+            settled = true;
             cleanup();
-            if (received) {
-              pollChatJobLegacy(jobId, target, assistantId, controller).then(resolve, reject);
-            } else {
-              pollChatJobLegacy(jobId, target, assistantId, controller).then(resolve, reject);
-            }
+            pollChatJobLegacy(jobId, target, assistantId, controller).then(resolve, reject);
           };
           controller?.signal?.addEventListener("abort", abortHandler, { once: true });
         });
@@ -2175,7 +2165,8 @@
           return jobStatusApi.kind(job.status);
         };
         try {
-          const { data } = await axios.post(`${CHAT_API}/jobs/${encodeURIComponent(jobId)}/cancel`);
+          const { data } = await target.account.post(`/jobs/${encodeURIComponent(jobId)}/cancel`);
+          if (!ownsChat(target.account)) return false;
           const disposition = jobStatusApi.cancellationDisposition(data?.status);
           applyAuthoritativeState(data);
           if (disposition === "confirmed") {
@@ -2183,9 +2174,11 @@
             return true;
           }
         } catch (cause) {
+          if (!ownsChat(target.account)) return false;
           if (cause?.response?.status === 409) {
             try {
-              const { data } = await axios.get(`${CHAT_API}/jobs/${encodeURIComponent(jobId)}`);
+              const { data } = await target.account.get(`/jobs/${encodeURIComponent(jobId)}`);
+              if (!ownsChat(target.account)) return false;
               const disposition = jobStatusApi.cancellationDisposition(data?.status);
               applyAuthoritativeState(data);
               if (disposition === "confirmed") {
@@ -2207,9 +2200,10 @@
       }
 
       async function recoverPersistedJobs() {
+        const account = chatAccount;
         try {
-          const { data: jobs } = await axios.get(`${CHAT_API}/jobs/recoverable`);
-          if (!Array.isArray(jobs)) return;
+          const { data: jobs } = await account.get("/jobs/recoverable");
+          if (!ownsChat(account) || !Array.isArray(jobs)) return;
           for (const job of jobs) {
             const target = sessionTarget(sessions.value.find((session) => session.id === job?.sessionId));
             if (!target || !job?.assistantId) continue;
@@ -2225,17 +2219,19 @@
             trackActiveJob(job, controller);
             void pollChatJob(job.id, target, job.assistantId, controller)
               .catch((cause) => {
-                if (cause?.name !== "AbortError") {
+                if (ownsChat(account) && cause?.name !== "AbortError") {
                   error.value = cause?.message || "任务状态恢复失败，正在等待下次连接后重试。";
                 }
               })
               .finally(() => {
+                if (!ownsChat(account)) return;
                 recoveryJobControllers.delete(job.id);
                 releaseActiveJob(job.sessionId, job.id);
                 cancellationRequestedSessions.delete(job.sessionId);
               });
           }
         } catch (cause) {
+          if (!ownsChat(account)) return;
           error.value = cause?.response?.data?.detail || cause?.message || "无法恢复后台任务状态。";
         }
       }
@@ -2266,13 +2262,14 @@
         assistant.promptTokens = promptTokens;
         assistant.streaming = true;
         if (!await persistSessionNow(session)) {
+          if (!ownsChat(target.account)) throw observerDetachedError();
           pendingJobSessions.delete(target.sessionId);
           syncSelectedJobState();
           throw new Error("会话保存失败，请刷新页面后重试。");
         }
         let job;
         try {
-          ({ data: job } = await axios.post(`${CHAT_API}/jobs/chat`, {
+          ({ data: job } = await target.account.post("/jobs/chat", {
             id: uid("job"),
             model,
             requestMessages,
@@ -2281,10 +2278,12 @@
             session,
           }));
         } catch (cause) {
+          if (!ownsChat(target.account)) throw observerDetachedError();
           pendingJobSessions.delete(target.sessionId);
           syncSelectedJobState();
           throw cause;
         }
+        if (!ownsChat(target.account)) throw observerDetachedError();
         pendingJobSessions.delete(target.sessionId);
         lifecycle.jobId = job.id;
         lifecycle.jobCreated = true;
@@ -2347,13 +2346,14 @@
         lifecycle.controller = controller;
         if (target.sessionId === selectedId.value) abortController.value = controller;
         if (!await persistSessionNow(session)) {
+          if (!ownsChat(target.account)) throw observerDetachedError();
           pendingJobSessions.delete(target.sessionId);
           syncSelectedJobState();
           throw new Error("会话保存失败，请刷新页面后重试。");
         }
         let job;
         try {
-          ({ data: job } = await axios.post(`${CHAT_API}/jobs/image`, {
+          ({ data: job } = await target.account.post("/jobs/image", {
             id: uid("job"),
             model,
             prompt,
@@ -2363,10 +2363,12 @@
             session,
           }));
         } catch (cause) {
+          if (!ownsChat(target.account)) throw observerDetachedError();
           pendingJobSessions.delete(target.sessionId);
           syncSelectedJobState();
           throw cause;
         }
+        if (!ownsChat(target.account)) throw observerDetachedError();
         pendingJobSessions.delete(target.sessionId);
         lifecycle.jobId = job.id;
         lifecycle.jobCreated = true;
@@ -2421,6 +2423,7 @@
             void generateSessionTitle(prompt, target, provisionalTitle, generation?.model);
           }
         } catch (err) {
+          if (!ownsChat(target.account)) return;
           if (err?.name === "ObserverDetachedError") {
             lifecycle.observerDetached = true;
             return;
@@ -2433,7 +2436,7 @@
           error.value = message;
           markAssistantTerminal(target, lifecycle.assistantId, "error", `调用失败：${message}`);
         } finally {
-          cancellationRequestedSessions.delete(target.sessionId);
+          if (ownsChat(target.account)) cancellationRequestedSessions.delete(target.sessionId);
           if (!lifecycle.observerDetached) {
             const targetSession = resolveSessionTarget(target, false);
             if (targetSession) {
@@ -2490,8 +2493,13 @@
         target.favorite = !previousFavorite;
         target.updatedAt = Date.now();
         session.updatedAt = Date.now();
-        void persistSessionNow(session).then((saved) => {
-          if (saved) return;
+        const account = chatAccount;
+        void persistSessionNow(session, { saveDraft: false }).then((saved) => {
+          if (!ownsChat(account)) return;
+          if (saved) {
+            persistLocalOnly();
+            return;
+          }
           target.favorite = previousFavorite;
           target.updatedAt = Date.now();
           session.updatedAt = Date.now();
@@ -2581,6 +2589,7 @@
             await sendChat(target, generation?.model, lifecycle);
           }
         } catch (err) {
+          if (!ownsChat(target.account)) return;
           if (!lifecycle.jobCreated) {
             session.messages = originalMessages;
             session.updatedAt = Date.now();
@@ -2598,7 +2607,7 @@
           error.value = messageText;
           markAssistantTerminal(target, lifecycle.assistantId, "error", `调用失败：${messageText}`);
         } finally {
-          cancellationRequestedSessions.delete(target.sessionId);
+          if (ownsChat(target.account)) cancellationRequestedSessions.delete(target.sessionId);
           if (!lifecycle.observerDetached) {
             const targetSession = resolveSessionTarget(target, false);
             if (targetSession) {
@@ -2641,10 +2650,36 @@
 
       let resizeObserver;
       let loadingOlderMessages = false;
-      let identityCheck = null;
-      const clearSensitiveChatView = () => {
+      let hydrating = null;
+      const clearSensitiveChatView = (reason = "") => {
+        chatAccount = null;
+        hydrating = null;
+        persistTimers.forEach((timer) => window.clearTimeout(timer));
+        persistTimers.clear();
+        scheduledPersists.clear();
+        for (const controller of recoveryJobControllers.values()) controller.abort(observerDetachedError());
+        for (const jobs of Object.values(activeJobsBySession.value)) {
+          for (const job of jobs) job.controller?.abort(observerDetachedError());
+        }
+        recoveryJobControllers.clear();
+        activeJobsBySession.value = {};
+        pendingJobSessions.clear();
+        cancellationRequestedSessions.clear();
+        deletedSessionIds.clear();
         sessions.value = [];
         selectedId.value = "";
+        syncSelectedJobState();
+        sessionQuery.value = "";
+        showFavoritesOnly.value = false;
+        renamingId.value = renameValue.value = "";
+        editingMessageId.value = editingMessageValue.value = "";
+        mode.value = "chat";
+        modelName.value = "default";
+        models.value = [];
+        error.value = reason;
+        dragActive.value = false;
+        contextCompressing.value = false;
+        lastAutoCompressionAt = 0;
         callLogs.value = [];
         settings.value = defaultPersonalSettings();
         globalSettings.value = defaultGlobalSettings();
@@ -2655,15 +2690,15 @@
         syncConflicts.value = {};
         serverSessionSnapshots.clear();
       };
-      const hydrateCurrentOwner = async ({ resetTransient = false } = {}) => {
-        sessions.value = loadSessions();
-        selectedId.value = readCache(SELECTED_KEY) || "";
-        settings.value = loadSettings();
-        callLogs.value = loadCallLogs();
-        sidebarCollapsed.value = readCache(SIDEBAR_KEY) === "true";
-        if (resetTransient) {
-          input.value = "";
-          files.value = [];
+      const hydrateCurrentOwner = async ({ account, canViewAllLogs }) => {
+        const changed = account !== chatAccount;
+        if (changed) {
+          chatAccount = account;
+          sessions.value = loadSessions();
+          selectedId.value = readCache(SELECTED_KEY) || "";
+          settings.value = loadSettings();
+          callLogs.value = loadCallLogs();
+          sidebarCollapsed.value = readCache(SIDEBAR_KEY) === "true";
         }
         error.value = "";
         if (!sessions.value.length) {
@@ -2672,30 +2707,28 @@
           selectedId.value = id;
         }
         await loadDbSettings();
+        if (!ownsChat(account)) return;
         await loadDbGlobalSettings();
+        if (!ownsChat(account)) return;
+        if (changed) void refreshModels();
         await loadDbSessions();
+        if (!ownsChat(account)) return;
         await recoverPersistedJobs();
-        if (cacheCapabilities.canViewAllLogs) void migrateLegacyStorageIfNeeded();
+        if (ownsChat(account) && canViewAllLogs) void migrateLegacyStorageIfNeeded();
       };
       const checkCurrentOwner = async () => {
-        if (identityCheck) return identityCheck;
-        identityCheck = activateOwnerCache()
-          .then(({ changed }) => {
-            if (changed) clearSensitiveChatView();
-            return hydrateCurrentOwner({ resetTransient: changed });
-          })
-          .catch((cause) => {
-            if (isAuthenticationFailure(cause)) {
-              // Login loss must hide the old owner's data without deleting recoverable owner-scoped cache.
-              clearSensitiveChatView();
-              error.value = "登录已失效，已隐藏本地聊天数据。请重新登录。";
-              return;
-            }
-            // A transient identity failure must not erase offline drafts or pending recovery data.
-            error.value = cause?.response?.data?.detail || cause?.message || "无法确认当前登录用户。";
-          })
-          .finally(() => { identityCheck = null; });
-        return identityCheck;
+        try {
+          const identity = await accounts.identify();
+          if (!identity || !resetViews.has(clearSensitiveChatView) || identity.account !== accounts.current || hydrating) return;
+          hydrating = identity.account;
+          try {
+            await hydrateCurrentOwner(identity);
+          } finally {
+            if (hydrating === identity.account) hydrating = null;
+          }
+        } catch (cause) {
+          error.value = cause?.response?.data?.detail || cause?.message || "无法确认当前登录用户。";
+        }
       };
       const handleReturnToView = () => {
         if (!document.hidden) {
@@ -2706,13 +2739,8 @@
       const clearCacheOnPageHide = () => flushPendingPersist();
 
       onMounted(() => {
-        checkCurrentOwner()
-          .then(() => refreshModels())
-          .then(scheduleScrollBottom)
-          .catch((cause) => {
-            error.value = cause?.response?.data?.detail || cause?.message || "无法读取当前用户的聊天数据。";
-            dbReady.value = false;
-          });
+        resetViews.add(clearSensitiveChatView);
+        checkCurrentOwner().then(scheduleScrollBottom);
         scheduleScrollBottom();
         window.addEventListener("focus", handleReturnToView);
         window.addEventListener("pageshow", handleReturnToView);
@@ -2728,14 +2756,8 @@
       if (onActivated) onActivated(() => checkCurrentOwner().then(scheduleScrollBottom));
       if (onBeforeUnmount) onBeforeUnmount(() => {
         flushPendingPersist();
-        for (const controller of recoveryJobControllers.values()) controller.abort(observerDetachedError());
-        for (const jobs of Object.values(activeJobsBySession.value)) {
-          for (const job of jobs) job.controller?.abort(observerDetachedError());
-        }
-        recoveryJobControllers.clear();
-        activeJobsBySession.value = {};
-        pendingJobSessions.clear();
-        cancellationRequestedSessions.clear();
+        resetViews.delete(clearSensitiveChatView);
+        clearSensitiveChatView();
         window.removeEventListener("focus", handleReturnToView);
         window.removeEventListener("pageshow", handleReturnToView);
         window.removeEventListener("pagehide", clearCacheOnPageHide);
@@ -2743,9 +2765,9 @@
         resizeObserver?.disconnect();
       });
       watch(selectedId, () => {
+        if (!ownsChat(chatAccount) || !selectedId.value || !current.value) return;
         syncSelectedJobState();
-        settings.value = loadSettings();
-        loadDbSettings();
+        if (!hydrating) void loadDbSettings();
         visibleMessageCount.value = Number(settings.value.lazyBatchSize) || 60;
         persistLocalOnly();
         scheduleScrollBottom();
@@ -2993,81 +3015,125 @@
       const logError = ref("");
       const dataMessage = ref("");
       const Button = components.VButton || "button";
-      let identityCheck = null;
-      let settingsHydrated = false;
+      const settingsAccount = ref(null);
+      const ownsSettings = (account) => !!account && account === settingsAccount.value && account === accounts.current;
+      const settingsError = ref("");
+      const settingsHydrated = ref(false);
+      const settingsBusy = ref(false);
+      const dataBusy = ref(false);
+      const readOnly = computed(() => !settingsHydrated.value || settingsBusy.value || dataBusy.value);
       const refreshLogs = async () => {
         const scope = logScope.value;
-        const account = cacheOwner;
+        const account = settingsAccount.value;
+        if (!ownsSettings(account)) return;
         try {
           const endpoint = scope === "all" ? "audit-logs/all" : scope === "audit" ? "audit-logs" : "call-logs";
-          const { data } = await axios.get(`${CHAT_API}/${endpoint}`);
-          if (account !== cacheOwner || scope !== logScope.value) return;
+          const { data } = await account.get(`/${endpoint}`);
+          if (!ownsSettings(account) || scope !== logScope.value) return;
           if (Array.isArray(data)) {
             logs.value = data;
             if (scope === "own") saveCallLogs(data);
           }
           logError.value = "";
         } catch (err) {
-          if (account !== cacheOwner || scope !== logScope.value) return;
+          if (!ownsSettings(account) || scope !== logScope.value) return;
           logs.value = [];
           logError.value = err?.response?.status === 403 ? "没有查看该记录的权限。" : "无法读取调用记录，请稍后重试。";
         }
       };
       const load = async () => {
+        const account = settingsAccount.value;
+        if (!ownsSettings(account) || settingsBusy.value) return;
+        settingsBusy.value = true;
+        settingsHydrated.value = false;
+        settingsError.value = "";
         try {
-          settings.value = await loadSettingsFromDb();
-          settingsHydrated = true;
+          const loaded = await loadSettingsFromDb(account);
+          if (!ownsSettings(account)) return;
+          settings.value = loaded;
+          settingsHydrated.value = true;
         } catch (cause) {
-          logError.value = `设置加载失败：${cause?.response?.data?.detail || cause?.message || "请求失败"}`;
+          if (!ownsSettings(account)) return;
+          settingsError.value = `设置加载失败：${cause?.response?.data?.detail || cause?.message || "请求失败"}。重新加载后才能保存。`;
+        } finally {
+          if (ownsSettings(account)) settingsBusy.value = false;
         }
       };
       const save = async () => {
+        const account = settingsAccount.value;
+        if (!ownsSettings(account) || readOnly.value) return;
+        settingsBusy.value = true;
         settings.value.lazyBatchSize = Math.max(20, Math.min(200, Number(settings.value.lazyBatchSize) || 60));
         settings.value.olderBatchSize = Math.max(10, Math.min(100, Number(settings.value.olderBatchSize) || 40));
         settings.value.autoCompressPercent = Math.max(50, Math.min(98, Number(settings.value.autoCompressPercent) || 85));
         settings.value.memoryText = String(settings.value.memoryText || "").slice(0, 20000);
         try {
-          settings.value = await saveSettingsToDb(settings.value);
-          logError.value = "";
+          const saved = await saveSettingsToDb(account, settings.value);
+          if (!ownsSettings(account)) return;
+          settings.value = saved;
+          settingsError.value = "";
         } catch (cause) {
-          logError.value = cause?.response?.data?.detail || "无法保存设置，请稍后重试。";
+          if (ownsSettings(account)) settingsError.value = cause?.response?.data?.detail || "无法保存设置，请稍后重试。";
+        } finally {
+          if (ownsSettings(account)) settingsBusy.value = false;
         }
       };
       const clearLogs = () => {
+        if (!ownsSettings(settingsAccount.value)) return;
         logs.value = [];
         saveCallLogs([]);
       };
       const exportOwnData = async () => {
-        dataMessage.value = "正在准备导出。日志和 Job 各最多导出 10,000 条，附件仅导出引用信息。";
+        const account = settingsAccount.value;
+        if (!ownsSettings(account) || dataBusy.value) return;
+        dataBusy.value = true;
+        dataMessage.value = "正在准备导出。" + EXPORT_LIMITS;
         try {
-          const { data } = await axios.get(`${CHAT_API}/me/export`);
-          downloadText(`halo-ai-console-data-${Date.now()}.json`, JSON.stringify(data, null, 2));
-          dataMessage.value = data?.partialExport
-            ? "已导出可确认归属的数据。部分历史记录未导出，请联系管理员核验。附件仅包含引用。"
-            : "导出完成。日志和 Job 各最多包含 10,000 条，附件文件本身不会包含在导出文件中。";
+          const { data } = await account.get("/me/export");
+          if (!ownsSettings(account)) return;
+          if (data?.owner !== account.owner) throw new Error("无法核验导出数据的归属，请刷新页面后重试。");
+          downloadText(`halo-ai-console-data-${Date.now()}.json`, JSON.stringify(data, null, 2), "application/json;charset=utf-8");
+          dataMessage.value = exportNotice(data);
         } catch (cause) {
+          if (!ownsSettings(account)) return;
           dataMessage.value = `个人数据导出失败：${cause?.response?.data?.detail || cause?.message || "请求失败"}`;
+        } finally {
+          if (ownsSettings(account)) dataBusy.value = false;
         }
       };
       const deleteOwnData = async () => {
-        if (!window.confirm("这会删除你的会话、Job、图片缓存、用量记录和个人设置；是否继续？审计日志是否删除由管理员策略决定。该操作不会删除 Halo 附件库中的上传文件，请前往附件管理单独删除。")) return;
+        const account = settingsAccount.value;
+        if (!ownsSettings(account) || dataBusy.value || settingsBusy.value) return;
+        if (!window.confirm("确定删除你的会话、Job、图片缓存、用量记录、个人设置和本地草稿吗？审计日志是否删除由管理员策略决定。Halo 附件仍会保留，请前往附件管理单独删除。")) return;
+        dataBusy.value = true;
+        dataMessage.value = "正在删除个人数据，请稍候。";
         try {
-          const { data } = await axios.delete(`${CHAT_API}/me/data`);
-          const failures = Array.isArray(data?.failures) ? data.failures : [];
-          if (failures.length) {
-            const details = failures.map((item) => `${resourceLabel(item.resource)}：${item.error || "删除失败"}`).join("；");
-            dataMessage.value = `个人数据已部分删除，仍有 ${failures.length} 项失败：${details}。请修复后重试。Halo 附件库中的上传文件不会由此操作删除，请前往附件管理单独删除。`;
+          const { data } = await account.delete("/me/data");
+          const { complete, message } = deletionResult(data);
+          // A late success may clear only the initiating namespace. Protect a newer login to the same account.
+          if (complete && (account === accounts.current || account.key !== accounts.current?.key)) clearOwnerCache(account);
+          if (!ownsSettings(account)) return;
+          if (!complete) {
+            dataMessage.value = message;
             return;
           }
-          clearOwnerCache();
-          window.alert("个人数据删除完成。该操作不会删除 Halo 附件库中的上传文件，请前往附件管理单独删除。");
+          resetAccount();
+          window.alert(message);
           window.location.reload();
         } catch (cause) {
-          logError.value = `个人数据删除失败：${cause?.response?.data?.detail || cause?.message || "请求失败"}`;
+          if (!ownsSettings(account)) return;
+          dataMessage.value = `个人数据删除失败：${cause?.response?.data?.detail || cause?.message || "请求失败"}`;
+        } finally {
+          if (ownsSettings(account)) dataBusy.value = false;
         }
       };
-      const clearSensitiveSettingsView = () => {
-        settingsHydrated = false;
+      const clearSensitiveSettingsView = (reason = "") => {
+        settingsAccount.value = null;
+        settingsHydrated.value = false;
+        settingsBusy.value = false;
+        dataBusy.value = false;
+        logError.value = reason;
+        settingsError.value = "";
         settings.value = defaultPersonalSettings();
         logs.value = [];
         canViewAllLogs.value = false;
@@ -3075,42 +3141,48 @@
         logScope.value = "own";
         dataMessage.value = "";
       };
-      const checkSettingsOwner = () => {
-        if (identityCheck) return identityCheck;
-        identityCheck = activateOwnerCache()
-          .then(({ canViewAllLogs: allowed, canViewAudit: audit, changed }) => {
-            if (changed) clearSensitiveSettingsView();
-            canViewAllLogs.value = allowed;
-            canViewAudit.value = audit;
-            if ((!allowed && logScope.value === "all") || (!audit && logScope.value === "audit")) {
-              logs.value = [];
-              logScope.value = "own";
-            }
-            return Promise.all([changed || !settingsHydrated ? load() : Promise.resolve(), refreshLogs()]);
-          })
-          .catch((cause) => {
-            if (isAuthenticationFailure(cause)) {
-              clearSensitiveSettingsView();
-              logError.value = "登录已失效，已隐藏本地设置和审计数据。请重新登录。";
-              return;
-            }
-            logError.value = cause?.response?.data?.detail || cause?.message || "无法确认当前登录用户。";
-          })
-          .finally(() => { identityCheck = null; });
-        return identityCheck;
+      const checkSettingsOwner = async () => {
+        try {
+          const identity = await accounts.identify();
+          if (!identity || !resetViews.has(clearSensitiveSettingsView) || identity.account !== accounts.current) return;
+          const { account, canViewAllLogs: allowed, canViewAudit: audit } = identity;
+          const changed = settingsAccount.value !== account;
+          settingsAccount.value = account;
+          canViewAllLogs.value = allowed;
+          canViewAudit.value = audit;
+          if ((!allowed && logScope.value === "all") || (!audit && logScope.value === "audit")) {
+            logs.value = [];
+            logScope.value = "own";
+          }
+          await Promise.all([changed || !settingsHydrated.value ? load() : null, refreshLogs()]);
+        } catch (cause) {
+          logError.value = cause?.response?.data?.detail || cause?.message || "无法确认当前登录用户。";
+        }
       };
       onMounted(() => {
+        resetViews.add(clearSensitiveSettingsView);
         checkSettingsOwner();
         window.addEventListener("focus", checkSettingsOwner);
+        window.addEventListener("pageshow", checkSettingsOwner);
       });
       if (onActivated) onActivated(checkSettingsOwner);
-      if (onBeforeUnmount) onBeforeUnmount(() => window.removeEventListener("focus", checkSettingsOwner));
+      if (onBeforeUnmount) onBeforeUnmount(() => {
+        resetViews.delete(clearSensitiveSettingsView);
+        clearSensitiveSettingsView();
+        window.removeEventListener("focus", checkSettingsOwner);
+        window.removeEventListener("pageshow", checkSettingsOwner);
+      });
       return () => h("div", { class: "ai-chat-settings" }, [
         h("style", AI_CHAT_CSS),
         h("section", { class: "settings-panel" }, [
           h("h1", "AI 聊天设置"),
+          settingsError.value ? h("div", { class: "settings-error", role: "alert" }, [
+            settingsError.value,
+            !settingsHydrated.value ? h(Button, { size: "sm", disabled: settingsBusy.value, onClick: checkSettingsOwner }, () => "重新加载") : null,
+          ]) : null,
           settings.value.hasUnverifiedData ? h("p", { class: "readonly-note" }, HISTORY_WARNING) : null,
           h("label", [h("span", "初始渲染消息数"), h("input", {
+            disabled: readOnly.value,
             type: "number",
             min: 20,
             max: 200,
@@ -3118,6 +3190,7 @@
             onInput: (event) => { settings.value.lazyBatchSize = Number(event.target.value); },
           })]),
           h("label", [h("span", "每次加载更早消息数"), h("input", {
+            disabled: readOnly.value,
             type: "number",
             min: 10,
             max: 100,
@@ -3135,6 +3208,7 @@
             }, "查看隐私与数据处理说明"),
           ]),
           h("label", [h("span", "自动压缩阈值（%）"), h("input", {
+            disabled: readOnly.value,
             type: "number",
             min: 50,
             max: 98,
@@ -3142,14 +3216,15 @@
             onInput: (event) => { settings.value.autoCompressPercent = Number(event.target.value); },
           })]),
           h("label", [h("span", "个人长期记忆 / 知识引用提示"), h("textarea", {
+            disabled: readOnly.value,
             value: settings.value.memoryText || "",
             onInput: (event) => { settings.value.memoryText = event.target.value; },
           })]),
-          h(Button, { type: "primary", onClick: save }, () => "保存设置"),
-          dataMessage.value ? h("p", { class: "readonly-note" }, dataMessage.value) : null,
+          h(Button, { type: "primary", disabled: readOnly.value, onClick: save }, () => "保存设置"),
+          h("p", { class: "readonly-note", role: "status" }, dataMessage.value || EXPORT_LIMITS),
           h("div", { class: "settings-data-actions" }, [
-            h(Button, { size: "sm", onClick: exportOwnData }, () => "导出我的数据"),
-            h(Button, { size: "sm", type: "danger", onClick: deleteOwnData }, () => "删除我的数据"),
+            h(Button, { size: "sm", disabled: !settingsAccount.value || dataBusy.value, onClick: exportOwnData }, () => "导出我的数据"),
+            h(Button, { size: "sm", type: "danger", disabled: !settingsAccount.value || dataBusy.value || settingsBusy.value, onClick: deleteOwnData }, () => "删除我的数据"),
           ]),
         ]),
         h("section", { class: "settings-panel" }, [

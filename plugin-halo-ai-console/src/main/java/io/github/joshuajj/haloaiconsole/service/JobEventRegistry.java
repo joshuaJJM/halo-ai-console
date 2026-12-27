@@ -1,6 +1,8 @@
 package io.github.joshuajj.haloaiconsole.service;
 
 import io.github.joshuajj.haloaiconsole.policy.JobLifecyclePolicy;
+import java.time.Duration;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,6 +15,17 @@ import reactor.core.publisher.Sinks;
 /** Owns ephemeral SSE sinks; persisted Job state remains the source of truth. */
 public final class JobEventRegistry {
   private final Map<String, Sinks.Many<Map<String, Object>>> sinks = new ConcurrentHashMap<>();
+  private final Map<Sinks.Many<Map<String, Object>>, Integer> listeners = new IdentityHashMap<>();
+  private final Duration refreshPeriod;
+  private boolean closed;
+
+  public JobEventRegistry() {
+    this(Duration.ofSeconds(10));
+  }
+
+  JobEventRegistry(Duration refreshPeriod) {
+    this.refreshPeriod = refreshPeriod;
+  }
 
   public Sinks.Many<Map<String, Object>> sink(String key) {
     // Replay the most recent state so an event emitted between registration and the
@@ -50,19 +63,39 @@ public final class JobEventRegistry {
     if (JobLifecyclePolicy.isTerminal(initial.get("status"))) {
       return Flux.just(new LinkedHashMap<>(initial));
     }
-    var sink = sink(key);
-    return Mono.defer(authoritativeRefresh)
-      .flatMapMany(latest -> {
-        if (JobLifecyclePolicy.isTerminal(latest.get("status"))) {
-          completeAndRemove(key, sink);
-          return Flux.just(new LinkedHashMap<>(latest));
-        }
-        return Flux.concat(Mono.just(new LinkedHashMap<>(latest)), sink.asFlux());
-      })
-      .switchIfEmpty(Flux.defer(() -> {
-        completeAndRemove(key, sink);
-        return Flux.empty();
-      }));
+    return Flux.defer(() -> {
+      Sinks.Many<Map<String, Object>> sink;
+      synchronized (this) {
+        if (closed) return Flux.empty();
+        sink = sink(key);
+        listeners.merge(sink, 1, Integer::sum);
+      }
+      var end = Sinks.<Void>empty();
+      var live = sink.asFlux().doFinally(signal -> end.tryEmitEmpty());
+      // Remote instances cannot emit into this JVM. Periodic reads are also a
+      // heartbeat for quiet providers. Never overlap reads on a slow store.
+      var persisted = Flux.interval(refreshPeriod).onBackpressureDrop()
+        .concatMap(tick -> Mono.defer(authoritativeRefresh)
+          .switchIfEmpty(Mono.fromRunnable(() -> completeAndRemove(key, sink))), 1)
+        .takeUntilOther(end.asMono());
+      return Mono.defer(authoritativeRefresh)
+        .flatMapMany(latest -> {
+          if (JobLifecyclePolicy.isTerminal(latest.get("status"))) {
+            emit(key, latest);
+            return Flux.just(new LinkedHashMap<>(latest));
+          }
+          return Flux.concat(Mono.just(new LinkedHashMap<>(latest)), Flux.merge(live, persisted));
+        })
+        .takeUntil(job -> JobLifecyclePolicy.isTerminal(job.get("status")))
+        .doFinally(signal -> releaseListener(key, sink));
+    });
+  }
+
+  private synchronized void releaseListener(String key, Sinks.Many<Map<String, Object>> sink) {
+    if (listeners.merge(sink, -1, Integer::sum) == 0) {
+      listeners.remove(sink);
+      remove(key, sink);
+    }
   }
 
   public void completeMatching(Predicate<String> matcher) {
@@ -75,7 +108,8 @@ public final class JobEventRegistry {
     });
   }
 
-  public void completeAll() {
+  public synchronized void completeAll() {
+    closed = true;
     sinks.values().forEach(Sinks.Many::tryEmitComplete);
     sinks.clear();
   }

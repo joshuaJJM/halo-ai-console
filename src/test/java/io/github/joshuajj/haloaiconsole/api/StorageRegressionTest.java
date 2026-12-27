@@ -23,6 +23,94 @@ import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 
 class StorageRegressionTest {
+  @Test
+  void corruptUsageStateCannotSilentlyResetRateOrTokenLimits() {
+    var daily = new DailyUsage(new ObjectMapper());
+    for (var key : List.of("tokens", "reservations", "requestTimes")) {
+      var data = new HashMap<String, String>();
+      data.put(key, "invalid");
+      assertThatThrownBy(() -> daily.reserve(data,
+        new io.github.joshuajj.haloaiconsole.policy.QuotaPolicy.Limits(2, 12, 1000),
+        0, 10, System.currentTimeMillis(), "job-1", "instance"))
+        .isInstanceOfSatisfying(ResponseStatusException.class,
+          error -> assertThat(error.getStatusCode().value()).isEqualTo(503));
+      assertThat(data).containsOnlyKeys(key);
+    }
+  }
+
+  @Test
+  void pendingCostBlocksOverspendButDoesNotBlockTheNextConcurrentSlot() {
+    var api = new HaloAiConsoleEndpoint(client, null, null, null, false);
+    var limits = Map.<String, Object>of("maxConcurrentJobs", 1, "dailyTokenLimit", 1000);
+    var hold = api.reserveUsage(team, limits, 10, 950, "job-first").block();
+    failNext = "halo-ai-console-v2-usage";
+    api.saveAuthoritativeLog(hold, "context-compression", "model", "success", "",
+      System.currentTimeMillis(), 100, 800, 900, Map.of()).block();
+    api.releaseUsageReservation(hold).block();
+    var next = new HaloAiConsoleEndpoint(client, null, null, null, false);
+    assertThatThrownBy(() -> next.reserveUsage(team, limits, 100, 200, "job-extra").block())
+      .isInstanceOf(ResponseStatusException.class).hasMessageContaining("Token");
+    var allowed = next.reserveUsage(team, limits, 1, 99, "job-next").block();
+    api.recoverJobs().block();
+    api.recoverJobs().block();
+    next.releaseUsageReservation(allowed).block();
+    var data = storage.list(team, OwnedConfigMaps.USAGE).single().block().getData();
+    assertThat(data).containsEntry("reservations", "{}").containsEntry("tokens", "900");
+    assertThat(storage.list(team, OwnedConfigMaps.LOG).count().block()).isOne();
+  }
+
+  @Test
+  void cancellationBeforeHandoffReleasesButActiveWorkerKeepsReservation() {
+    var api = new HaloAiConsoleEndpoint(client, null, null, null, false);
+    var limits = Map.<String, Object>of("maxConcurrentJobs", 1);
+    var cancelled = api.createReservedJob(api.reserveUsage(team, limits, 5, 10, "job-1"),
+      Mono.never(), new HashMap<>(), unused -> { throw new AssertionError("too early"); }).subscribe();
+    cancelled.dispose();
+    assertThat(storage.list(team, OwnedConfigMaps.USAGE).single().block().getData())
+      .containsEntry("reservations", "{}");
+    var job = new HashMap<String, Object>(Map.of("id", "job-2", "owner", "team",
+      "status", "running", "type", "chat"));
+    var work = reactor.core.publisher.Sinks.<Void>empty();
+    api.createReservedJob(api.reserveUsage(team, limits, 5, 10, "job-2"), Mono.just(Map.of()),
+      job, hold -> api.startExecution(hold, Map.of(), work.asMono())).block();
+    assertThatThrownBy(() -> api.reserveUsage(team, limits, 1, 1, "job-3").block())
+      .isInstanceOf(ResponseStatusException.class).hasMessageContaining("并发");
+    work.tryEmitEmpty();
+    assertThat(storage.list(team, OwnedConfigMaps.USAGE).single().block().getData())
+      .containsEntry("reservations", "{}");
+  }
+
+  @Test
+  void activeJobCannotBeDisplacedByRecentCompletedJobs() throws Exception {
+    var api = new HaloAiConsoleEndpoint(client, null, null, null, false);
+    for (int index = 0; index <= 110; index++) {
+      var id = "job-" + index;
+      var value = Map.of("owner", team.name(), "id", id, "status", index == 0 ? "running" : "success",
+        "updatedAt", index == 0 ? 1L : System.currentTimeMillis() + index);
+      storage.create(team, OwnedConfigMaps.JOB, id,
+        Map.of("job", new ObjectMapper().writeValueAsString(value))).block();
+    }
+    var jobs = api.recoverableJobs(team).block();
+    assertThat(jobs).hasSize(101).extracting(item -> item.get("id"))
+      .contains("job-0", "job-110").doesNotContain("job-1");
+  }
+
+  @Test
+  void jsonBodyRejectsAnEmptyStreamAndMeasuresOneMiBInBytes() {
+    var api = new HaloAiConsoleEndpoint(client, null, null, null, false);
+    var buffer = org.springframework.core.io.buffer.DefaultDataBufferFactory.sharedInstance;
+    for (var length : List.of(0, 1_048_576, 1_048_577)) {
+      var bytes = ("{}" + " ".repeat(Math.max(0, length - 2))).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      var request = (ServerRequest) Proxy.newProxyInstance(getClass().getClassLoader(),
+        new Class<?>[] {ServerRequest.class}, (proxy, method, args) -> length == 0
+          ? Flux.empty() : Flux.just(buffer.wrap(bytes)));
+      if (length == 1_048_576) assertThat(api.requestBodyMap(request).block()).isEmpty();
+      else assertThatThrownBy(() -> api.requestBodyMap(request).block())
+        .isInstanceOfSatisfying(ResponseStatusException.class,
+          error -> assertThat(error.getStatusCode().value()).isEqualTo(400));
+    }
+  }
+
   private final Map<String, ConfigMap> db = new HashMap<>();
   private final Instant born = Instant.parse("2025-01-01T00:00:00Z");
   private final Account team = new Account("team", born);
@@ -135,6 +223,8 @@ class StorageRegressionTest {
     return (ServerRequest) Proxy.newProxyInstance(getClass().getClassLoader(),
       new Class<?>[] {ServerRequest.class}, (proxy, method, args) -> {
         if ("principal".equals(method.getName())) return Mono.just(auth);
+        if ("headers".equals(method.getName())) return Proxy.newProxyInstance(
+          getClass().getClassLoader(), new Class<?>[] {ServerRequest.Headers.class}, (header, call, params) -> null);
         throw new UnsupportedOperationException(method.getName());
       });
   }
@@ -151,8 +241,8 @@ class StorageRegressionTest {
     }
     assertThat(endpoint.sessionsForExport(team).block()).singleElement().satisfies(
       session -> assertThat(session.get("title")).isEqualTo("team"));
-    assertThat(endpoint.deleteOwnedConfigMaps(team, OwnedConfigMaps.SESSION).block()).isOne();
-    assertThat(endpoint.deleteOwnedConfigMaps(team, OwnedConfigMaps.JOB).block()).isZero();
+    assertThat(endpoint.deleteOwnedConfigMaps(team, OwnedConfigMaps.SESSION).count().block()).isOne();
+    assertThat(endpoint.deleteOwnedConfigMaps(team, OwnedConfigMaps.JOB).count().block()).isZero();
     assertThat(endpoint.sessionsForExport(dev).block()).singleElement().satisfies(
       session -> assertThat(session.get("title")).isEqualTo("team-dev"));
     assertThat(db).hasSize(4);

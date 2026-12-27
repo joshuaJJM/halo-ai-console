@@ -13,6 +13,12 @@ public final class RemoteImageContentPolicy {
   }
 
   public static URI requirePublicHttpsUri(String value) throws IOException {
+    return resolve(value).uri();
+  }
+
+  record Destination(URI uri, InetAddress address) {}
+
+  static Destination resolve(String value) throws IOException {
     final URI uri;
     try {
       uri = URI.create(value);
@@ -20,7 +26,8 @@ public final class RemoteImageContentPolicy {
       throw new IOException("生成图片地址格式无效。", error);
     }
     if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
-      || uri.getHost().isBlank() || uri.getUserInfo() != null
+      || uri.getHost().isBlank() || uri.getUserInfo() != null || uri.getFragment() != null
+      || uri.getHost().contains("%")
       || (uri.getPort() != -1 && uri.getPort() != 443)) {
       throw new IOException("生成图片地址必须是公网 HTTPS 地址。");
     }
@@ -38,7 +45,7 @@ public final class RemoteImageContentPolicy {
         throw new IOException("生成图片地址不能指向本机、内网或保留地址。");
       }
     }
-    return uri;
+    return new Destination(uri, InetAddress.getByAddress(uri.getHost(), addresses[0].getAddress()));
   }
 
   public static byte[] decodeBase64(String encoded, long maxBytes) throws IOException {
@@ -55,7 +62,7 @@ public final class RemoteImageContentPolicy {
       throw new IOException("生成图片超过大小限制。");
     }
     try {
-      var decoded = Base64.getMimeDecoder().decode(compact);
+      var decoded = Base64.getDecoder().decode(compact);
       if (decoded.length > maxBytes) {
         throw new IOException("生成图片超过大小限制。");
       }
@@ -77,11 +84,13 @@ public final class RemoteImageContentPolicy {
     }
     var first = Byte.toUnsignedInt(address[0]);
     var second = Byte.toUnsignedInt(address[1]);
-    if (isAllZero(address) || (first == 0 && isOnlyLastByteOne(address))
-      || (first & 0xfe) == 0xfc || (first == 0xfe && (second & 0xc0) == 0x80)) {
-      return false;
-    }
-    return first < 0xff;
+    // Global unicast only. Exclude protocol assignments, documentation and 6to4.
+    var third = Byte.toUnsignedInt(address[2]);
+    var fourth = Byte.toUnsignedInt(address[3]);
+    return (first & 0xe0) == 0x20
+      && !(first == 0x20 && second == 0x01 && (third < 2 || (third == 0x0d && fourth == 0xb8)))
+      && !(first == 0x20 && second == 0x02)
+      && !(first == 0x3f && second == 0xff && (third & 0xf0) == 0);
   }
 
   private static boolean isPublicIpv4(byte[] address) {
@@ -92,7 +101,10 @@ public final class RemoteImageContentPolicy {
       && !(first == 169 && second == 254)
       && !(first == 172 && second >= 16 && second <= 31)
       && !(first == 192 && (second == 0 || second == 168))
-      && !(first == 198 && (second == 18 || second == 19));
+      && !(first == 192 && second == 88 && Byte.toUnsignedInt(address[2]) == 99)
+      && !(first == 198 && (second == 18 || second == 19))
+      && !(first == 198 && second == 51 && Byte.toUnsignedInt(address[2]) == 100)
+      && !(first == 203 && second == 0 && Byte.toUnsignedInt(address[2]) == 113);
   }
 
   private static boolean isIpv4Mapped(byte[] address) {
@@ -104,21 +116,4 @@ public final class RemoteImageContentPolicy {
     return address[10] == (byte) 0xff && address[11] == (byte) 0xff;
   }
 
-  private static boolean isAllZero(byte[] address) {
-    for (var value : address) {
-      if (value != 0) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private static boolean isOnlyLastByteOne(byte[] address) {
-    for (var index = 1; index < address.length - 1; index++) {
-      if (address[index] != 0) {
-        return false;
-      }
-    }
-    return address[address.length - 1] == 1;
-  }
 }

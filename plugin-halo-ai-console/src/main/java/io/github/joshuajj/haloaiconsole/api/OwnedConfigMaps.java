@@ -22,6 +22,7 @@ final class OwnedConfigMaps {
   static final String JOB = "job";
   static final String LOG = "log";
   static final String USAGE = "usage";
+  static final String SESSION_KEY_PREFIX = "session:";
   static final String VERIFIED = "halo-ai-console.halo.run/verified-account";
   private static final String LEGACY = "halo-ai-console-";
   private static final String CURRENT = "halo-ai-console-v2-";
@@ -76,6 +77,33 @@ final class OwnedConfigMaps {
 
   private enum Match { OWN, OTHER, UNKNOWN }
 
+  boolean owns(Account account, String kind, ConfigMap item) {
+    return match(account, kind, item, null) == Match.OWN;
+  }
+
+  // Older markers contained only the version and time. Resolve the suffix only after
+  // administrator verification, and never accept an ambiguous historical prefix.
+  String tombstoneId(Account account, ConfigMap item) {
+    var data = item.getData();
+    if (data.containsKey("_recordId")) return data.get("_recordId");
+    var meta = item.getMetadata();
+    if (meta.getAnnotations() == null || !account.namespace().equals(meta.getAnnotations().get(VERIFIED))
+      || !data.keySet().equals(java.util.Set.of("tombstoneVersion", "deletedAt"))) return null;
+    try {
+      if (Long.parseLong(data.get("tombstoneVersion")) <= 0 || Long.parseLong(data.get("deletedAt")) <= 0) {
+        return null;
+      }
+    } catch (NumberFormatException invalid) {
+      return null;
+    }
+    var name = meta.getName();
+    var ids = historicBases(account, SESSION).stream().distinct()
+      .filter(base -> name.startsWith(base + "-"))
+      .map(base -> name.substring(base.length() + 1))
+      .filter(id -> !id.isBlank() && id.equals(KubernetesNamePolicy.canonicalName("chat", id))).toList();
+    return ids.size() == 1 ? ids.getFirst() : null;
+  }
+
   private Match match(Account account, String kind, ConfigMap item, String expectedId) {
     var meta = item.getMetadata();
     var name = meta.getName();
@@ -105,6 +133,8 @@ final class OwnedConfigMaps {
       } catch (Exception invalid) {
         return Match.UNKNOWN;
       }
+    } else if (!current && id == null) {
+      id = tombstoneId(account, item);
     }
     if (!current && LOG.equals(kind)) {
       // Older log IDs are timestamp + UUID. The stored server-authored owner is mandatory.
@@ -175,7 +205,48 @@ final class OwnedConfigMaps {
 
   Flux<ConfigMap> list(Account account, String kind) {
     return candidates(account, kind)
-      .filter(item -> match(account, kind, item, null) == Match.OWN);
+      .filter(item -> owns(account, kind, item));
+  }
+
+  // Lazy global sweep, once per cleanup pass with expired markers. Legacy markers
+  // may have a verified namespace but no account name to look up individually.
+  Mono<Map<String, Account>> accountsByNamespace() {
+    return client.list(User.class, user -> user.getMetadata() != null
+        && user.getMetadata().getName() != null && !user.getMetadata().getName().isBlank()
+        && user.getMetadata().getCreationTimestamp() != null && user.getMetadata().getDeletionTimestamp() == null,
+        Comparator.comparing(user -> user.getMetadata().getName()))
+      .map(user -> new Account(user.getMetadata().getName(), user.getMetadata().getCreationTimestamp()))
+      .collectMap(Account::namespace);
+  }
+
+  Mono<Boolean> clearVerifiedSessionCopies(Account account, String sessionId) {
+    var stores = Flux.concat(Mono.just(key(account, STORE, "")), Flux.fromIterable(historicBases(account, STORE)));
+    return stores.distinct().concatMap(name -> client.fetch(ConfigMap.class, name))
+      .concatMap(store -> {
+        var ownership = match(account, STORE, store, null);
+        if (ownership == Match.UNKNOWN) return Mono.just(false);
+        if (ownership == Match.OTHER) return Mono.just(true);
+        var data = new LinkedHashMap<>(store.getData());
+        var key = SESSION_KEY_PREFIX + sessionId;
+        if (!data.containsKey(key)) return Mono.just(true);
+        try {
+          if (!sessionId.equals(mapper.readTree(data.get(key)).path("id").asText())) return Mono.just(false);
+        } catch (Exception malformed) {
+          return Mono.just(false);
+        }
+        data.remove(key);
+        store.setData(data);
+        return client.update(store).map(saved -> !saved.getData().containsKey(key)).defaultIfEmpty(false);
+      })
+      .all(Boolean::booleanValue);
+  }
+
+  Mono<Boolean> mayHaveSessionCopies(Account account) {
+    return candidates(account, STORE).any(store -> switch (match(account, STORE, store, null)) {
+      case UNKNOWN -> true;
+      case OTHER -> false;
+      case OWN -> store.getData().keySet().stream().anyMatch(key -> key.startsWith(SESSION_KEY_PREFIX));
+    });
   }
 
   Flux<String> unverified(Account account) {
