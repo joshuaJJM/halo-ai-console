@@ -56,6 +56,8 @@ AI Foundation: >=1.0.1
 License: GNU AGPL v3
 Artifact: halo-ai-console-0.4.1-beta.4.jar
 Checksum: halo-ai-console-0.4.1-beta.4.jar.sha256
+SHA-256: c53e5d6be30004de26b9f40f5b5e39b916df33022322699e83e0469015222013
+Source: d7cefa4ed22bb06e56a0397e5ea0e4a141d354e3
 ```
 
-`0.4.1-beta.4` is reserved for verification. Publication requires maintainer review, a new immutable JAR, a matching SHA-256 file, and a new `v0.4.1-beta.4` tag. The distributed `0.4.1-alpha.14` and published `0.3.5` artifacts remain unchanged.
+The draft for `0.4.1-beta.4` contains the verified JAR and its checksum. The asset digests match the local files. Publication requires maintainer review and a permanent `v0.4.1-beta.4` tag on the source commit above. Do not rebuild the assets for publication. The distributed `0.4.1-alpha.14` and published `0.3.5` artifacts remain unchanged.
