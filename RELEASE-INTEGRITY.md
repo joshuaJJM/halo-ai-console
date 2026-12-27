@@ -45,13 +45,15 @@ Checksum: halo-ai-console-0.3.5.jar.sha256
 
 ## Next unpublished test build
 
+`0.4.1-beta.1` was used only for isolated installation checks. Valid image uploads returned 502. The next candidate uses a new version and leaves that test JAR unchanged.
+
 ```text
-Halo AI Console: 0.4.1-beta.1
+Halo AI Console: 0.4.1-beta.2
 Halo: >=2.25.0
 AI Foundation: >=1.0.1
 License: GNU AGPL v3
-Artifact: halo-ai-console-0.4.1-beta.1.jar
-Checksum: halo-ai-console-0.4.1-beta.1.jar.sha256
+Artifact: halo-ai-console-0.4.1-beta.2.jar
+Checksum: halo-ai-console-0.4.1-beta.2.jar.sha256
 ```
 
-`0.4.1-beta.1` is reserved for verification. Publication requires maintainer review, a new immutable JAR, a matching SHA-256 file, and a new `v0.4.1-beta.1` tag. The distributed `0.4.1-alpha.14` and published `0.3.5` artifacts remain unchanged.
+`0.4.1-beta.2` is reserved for verification. Publication requires maintainer review, a new immutable JAR, a matching SHA-256 file, and a new `v0.4.1-beta.2` tag. The distributed `0.4.1-alpha.14` and published `0.3.5` artifacts remain unchanged.

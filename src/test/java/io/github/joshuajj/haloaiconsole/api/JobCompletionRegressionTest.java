@@ -52,11 +52,28 @@ class JobCompletionRegressionTest {
   private Mono<URI> link = Mono.just(URI.create(LINK));
   private Mono<ImageResult> result = Mono.empty();
   private Mono<StreamingText> stream = Mono.empty();
+  private String policyName = "site-uploads";
+  private Instant created = owner.created();
 
   private final ReactiveExtensionClient client = (ReactiveExtensionClient) Proxy.newProxyInstance(
     getClass().getClassLoader(), new Class<?>[] {ReactiveExtensionClient.class}, (proxy, method, args) ->
       Mono.defer(() -> {
-        if (method.getName().equals("fetch")) return Mono.justOrEmpty(db.get(args[1])).map(this::copy);
+        if (method.getName().equals("fetch")) {
+          if (args[0] == run.halo.app.core.extension.User.class) {
+            var user = new run.halo.app.core.extension.User();
+            user.setMetadata(new Metadata());
+            user.getMetadata().setName(owner.name());
+            user.getMetadata().setCreationTimestamp(created);
+            return Mono.just(user);
+          }
+          if ("system".equals(args[1]) && "default-policy".equals(policyName)) return Mono.empty();
+          if ("system".equals(args[1]) || "system-default".equals(args[1])) {
+            var settings = new ConfigMap();
+            settings.setData(Map.of("attachment", "{\"console\":{\"policyName\":\"" + policyName + "\"}}"));
+            return Mono.just(settings);
+          }
+          return Mono.justOrEmpty(db.get(args[1])).map(this::copy);
+        }
         var item = (ConfigMap) args[0];
         if (failCommit && item.getData().getOrDefault("job", "").contains("\"status\":\"success\"")) {
           failCommit = false;
@@ -74,9 +91,14 @@ class JobCompletionRegressionTest {
     getClass().getClassLoader(), new Class<?>[] {AttachmentService.class}, (proxy, method, args) -> {
       return switch (method.getName()) {
         case "upload" -> {
+          assertThat(args[0]).isEqualTo(owner.name());
+          assertThat(args[1]).isEqualTo(policyName);
+          assertThat(args[3]).isInstanceOf(org.springframework.http.codec.multipart.FilePart.class);
           var attachment = new Attachment();
           attachment.setMetadata(new Metadata());
           attachment.getMetadata().setName("generated");
+          attachment.getMetadata().setCreationTimestamp(Instant.now());
+          attachment.getMetadata().setAnnotations(Map.of("internal", "storage-only"));
           yield Mono.just(attachment);
         }
         case "getPermalink" -> link.doOnSubscribe(ignored -> waitingForLink.countDown());
@@ -97,6 +119,29 @@ class JobCompletionRegressionTest {
         return stream;
       }
     }, attachments, null, false);
+
+  @Test
+  void uploadReturnsOnlyTheAttachmentReferenceEvenWithRealisticHaloTimestamps() {
+    var response = (org.springframework.web.reactive.function.server.EntityResponse<?>)
+      api.forwardAttachmentUpload(owner, new byte[5], org.springframework.http.MediaType.IMAGE_PNG).block(WAIT);
+    assertThat(response.statusCode().value()).isEqualTo(200);
+    var body = (Map<?, ?>) response.entity();
+    assertThat(body.get("metadata")).isEqualTo(Map.of("name", "generated"));
+    assertThat(body.get("status")).isEqualTo(Map.of("permalink", LINK));
+    assertThat(((Map<?, ?>) body.get("spec")).get("mediaType")).isEqualTo("image/png");
+    assertThat(body.toString()).doesNotContain("storage-only", "creationTimestamp");
+  }
+
+  @Test
+  void uploadUsesTheDefaultConsolePolicyButRejectsARecreatedAccount() {
+    policyName = "default-policy";
+    assertThat(api.forwardAttachmentUpload(owner, new byte[5], org.springframework.http.MediaType.IMAGE_PNG)
+      .block(WAIT).statusCode().value()).isEqualTo(200);
+    created = created.plusSeconds(1);
+    assertThatThrownBy(() -> api.forwardAttachmentUpload(owner, new byte[5],
+      org.springframework.http.MediaType.IMAGE_PNG).block(WAIT))
+      .isInstanceOf(ResponseStatusException.class).hasMessageContaining("502");
+  }
 
   private ConfigMap copy(ConfigMap item) {
     var copy = new ConfigMap();

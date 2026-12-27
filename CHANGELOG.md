@@ -2,7 +2,18 @@
 
 本项目遵循 Semantic Versioning。历史制品一经发布即保持不变。
 
-## [0.4.1-beta.1] - 2026-12-27 (unpublished candidate)
+## [0.4.1-beta.2] - 2026-12-27 (unpublished candidate)
+
+### Fixed
+
+- 修复普通用户和管理员上传有效图片返回 502 的问题。上传与后台生图都读取 Halo 控制台附件策略和分组，并在保存前复核任务所属账号。
+- 上传结果仅返回附件名称、公开文件信息和访问链接，避免内部元数据或时间戳引起响应转换失败。
+
+### Compatibility
+
+- Halo `>=2.25.0`，AI Foundation `>=1.0.1`。需配置可用的控制台附件策略。升级时请同时阅读下方相对 0.3.5 的变更与核验步骤。
+
+## [0.4.1-beta.1] - 2026-12-27 (local verification only)
 
 ### Fixed
 

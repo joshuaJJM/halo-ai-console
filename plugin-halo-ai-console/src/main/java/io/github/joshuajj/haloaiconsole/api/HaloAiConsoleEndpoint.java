@@ -46,7 +46,6 @@ import reactor.util.retry.Retry;
 import reactor.core.Disposable;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.security.core.Authentication;
-import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -135,6 +134,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   private final ReactiveExtensionClient client;
   private final AiFoundationModelInvoker modelInvoker;
   private final AttachmentService attachmentService;
+  private final ConsoleAttachmentStore uploads;
   private final ObjectMapper objectMapper = new ObjectMapper();
   private final DailyUsage usage = new DailyUsage(objectMapper);
   private final String instanceId = safeName("instance", UUID.randomUUID().toString());
@@ -162,6 +162,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     this.client = client;
     this.modelInvoker = modelInvoker;
     this.attachmentService = attachmentService;
+    this.uploads = new ConsoleAttachmentStore(client, attachmentService, storage);
     if (!schedule) return;
     lifecycleDisposables.add(Flux.interval(Duration.ZERO, Duration.ofSeconds(10))
       .onBackpressureDrop()
@@ -1021,7 +1022,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
                 .subscribeOn(Schedulers.boundedElastic())
                 .onErrorMap(ImageUploadPolicy.InvalidImageException.class,
                   error -> badRequest(error.getMessage()))
-                .flatMap(image -> forwardAttachmentUpload(image.bytes(),
+                .flatMap(image -> forwardAttachmentUpload(owner, image.bytes(),
                   MediaType.parseMediaType(image.mediaType())));
             } finally {
               DataBufferUtils.release(buffer);
@@ -1044,19 +1045,24 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     });
   }
 
-  private Mono<ServerResponse> forwardAttachmentUpload(byte[] bytes, MediaType mediaType) {
+  Mono<ServerResponse> forwardAttachmentUpload(Account owner, byte[] bytes, MediaType mediaType) {
     var filename = "ai-upload-" + UUID.randomUUID() + ".png";
-    return attachmentService.upload(null, null, filename,
-        Flux.just(DefaultDataBufferFactory.sharedInstance.wrap(bytes)), mediaType)
+    return uploads.upload(owner, filename, bytes, mediaType)
       .flatMap(attachment -> attachmentService.getPermalink(attachment)
         .flatMap(permalink -> {
-          var response = objectMapper.convertValue(attachment, new TypeReference<Map<String, Object>>() {});
-          var status = castMapValue(response.get("status"));
-          status.put("permalink", permalink.toString());
-          response.put("status", status);
-          return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(response);
+          // Halo metadata includes Java time values and internal storage annotations.
+          // Only the public reference is needed by the chat client.
+          var name = idOf(attachment);
+          if (name.isBlank() || permalink.toString().isBlank()) {
+            return Mono.error(new IllegalStateException("未能获取已上传附件的引用。"));
+          }
+          return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(Map.of(
+            "metadata", Map.of("name", name),
+            "spec", Map.of("mediaType", mediaType.toString(), "size", bytes.length, "displayName", filename),
+            "status", Map.of("permalink", permalink.toString())));
         }))
       .switchIfEmpty(Mono.error(new IllegalStateException("附件服务未返回文件或访问链接。")))
+      .doOnError(error -> log.warn("Halo Console attachment upload failed ({})", error.getClass().getSimpleName()))
       .onErrorMap(error -> new ResponseStatusException(HttpStatus.BAD_GATEWAY,
         "Halo 附件服务无法保存该图片，请检查附件存储策略后重试。", error));
   }
@@ -1426,7 +1432,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           return Mono.<Void>error(new JobFailure("模型返回的图片数量超过限制，请减少生成数量后重试。"));
         }
         return Flux.fromIterable(result.images())
-          .concatMap(image -> persistGeneratedImage(image, maxImageBytes, batch))
+          .concatMap(image -> persistGeneratedImage(owner, image, maxImageBytes, batch))
           .collectList()
           .flatMap(images -> {
             state.put("images", images);
@@ -1546,13 +1552,12 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     }
   }
 
-  private Mono<String> persistGeneratedImage(AiFoundationModelInvoker.GeneratedImage image,
+  private Mono<String> persistGeneratedImage(Account owner, AiFoundationModelInvoker.GeneratedImage image,
     long maxImageBytes, GeneratedImageBatch batch) {
     return generatedImageBytes(image, maxImageBytes)
       .publishOn(Schedulers.boundedElastic())
       .map(bytes -> ImageUploadPolicy.sanitize(bytes, maxImageBytes))
-      .flatMap(sanitized -> attachmentService.upload(null, null, "ai-generated.png",
-          Flux.just(DefaultDataBufferFactory.sharedInstance.wrap(sanitized.bytes())),
+      .flatMap(sanitized -> uploads.upload(owner, "ai-generated-" + UUID.randomUUID() + ".png", sanitized.bytes(),
           MediaType.parseMediaType(sanitized.mediaType()))
         .doOnNext(batch::uploaded)
         .flatMap(attachmentService::getPermalink))
