@@ -214,6 +214,17 @@ test("site storage can be completely unavailable while chat and settings still l
   assert.equal(host.storage.size, 0);
 });
 
+test("switching accounts removes synced conversations, preferences and call summaries", async () => {
+  const host = consoleHost();
+  await host.mount("HaloAiConsole");
+  for (const entry of ["settings", "selected", "call-logs"]) host.storage.set(key("alice", entry), "private");
+  host.storage.set(key("alice", "sessions"), JSON.stringify([{ id: "already-synced", title: "private" }]));
+  await host.focus("bob");
+  for (const entry of ["sessions", "settings", "selected", "call-logs"]) {
+    assert.equal(host.storage.has(key("alice", entry)), false);
+  }
+});
+
 test("a 401 hides the chat but preserves and retries a failed rename even after recent-cache eviction", async () => {
   const host = consoleHost();
   const chat = await host.mount("HaloAiConsole");
@@ -360,7 +371,7 @@ for (const [name, label] of [["GET me/export", "导出我的数据"], ["DELETE m
     assert.equal(host.reloads, 0);
     assert.equal(host.alerts.length, 0);
     assert.deepEqual([...host.storage].filter(([id]) => id.includes("key-bob")), before);
-    assert.equal(host.storage.has(key("alice", "settings")), name === "GET me/export");
+    assert.equal(host.storage.has(key("alice", "settings")), false);
     assert.doesNotMatch(settings.text(), /导出完成|删除完成/);
   });
 }

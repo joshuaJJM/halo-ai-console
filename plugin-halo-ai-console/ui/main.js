@@ -1411,10 +1411,10 @@
         if (readCache(MIGRATION_DISMISSED_KEY) === "true") return;
         try {
           const { data } = await account.get("/migration/legacy/status");
-          if (!ownsChat(account)) return;
+          if (!ownsChat(account) || data?.available === false) return;
           const total = Number(data?.total || 0);
           if (!total) return;
-          const ok = window.confirm(`检测到 ${total} 条旧版 AI 聊天数据。是否迁移到新版按用户拆分的存储？迁移完成后会删除旧版对象，避免脏数据残留。`);
+          const ok = window.confirm(`检测到 ${total} 条旧版 AI 聊天数据。是否复制到按用户拆分的存储？原对象会保留，请先备份。`);
           if (!ok) {
             writeCache(MIGRATION_DISMISSED_KEY, "true");
             return;
@@ -3198,6 +3198,8 @@
             onInput: (event) => { settings.value.olderBatchSize = Number(event.target.value); },
           })]),
           h("p", "聊天历史、消息编辑和调用记录会同步到 Halo 数据库；浏览器本地缓存只作为离线兜底。"),
+          canViewAllLogs.value ? h("p", { class: "readonly-note" },
+            "如需迁移早期扩展对象，当前版本无法读取旧索引，请在旧环境中导出。旧版 ConfigMap 的账号归属核验步骤见隐私说明。") : null,
           h("p", { class: "readonly-note" }, `图片大小上限由管理员在插件详情的“基本设置”中统一配置。当前前端提示值约 ${settings.value.imageMaxSizeMb || 8} MB，此处不可修改。`),
           h("p", { class: "readonly-note" }, [
             "消息和附件可能会发送给管理员配置的第三方 AI 服务。当前版本的隐私与数据处理说明：",

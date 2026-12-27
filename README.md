@@ -11,7 +11,7 @@ Halo AI Console 是一个由社区维护的 Halo Console 插件，基于 AI Foun
 - AI chat workspace inside Halo Console
 - AI Foundation model discovery and capability-aware default model selection
 - Chat, multimodal input, and image generation through backend jobs
-- Server-sent events for live generation updates without frontend polling
+- Server-sent events with persisted Job recovery and fallback polling
 - Persisted conversation history, favorites, tags, search, and message editing
 - Context compression, session memory, and token usage estimates
 - User-scoped settings plus administrator model policy and usage limits
@@ -22,7 +22,7 @@ Halo AI Console 是一个由社区维护的 Halo Console 插件，基于 AI Foun
 
 The plugin source lives in [`plugin-halo-ai-console`](plugin-halo-ai-console/).
 
-Current plugin version: `0.4.1-alpha.18`.
+Current plugin version: `0.4.1-beta.1`.
 
 Back up the database and export personal data before upgrading. New records use account-bound v2 keys. Unverified older sessions and personal stores are retained but require administrator verification. See [PRIVACY.md](PRIVACY.md).
 
@@ -38,10 +38,10 @@ The plugin descriptor declares AI Foundation as the required dependency `>=1.0.1
 
 ## Packaging
 
-The next release artifact will be:
+The current verification build is:
 
 ```text
-halo-ai-console-0.4.1-alpha.18.jar
+halo-ai-console-0.4.1-beta.1.jar
 ```
 
 The `dist/` directory keeps only immutable historical packaged jars for quick download and regression comparison. It does not contain unreleased development builds.
@@ -67,16 +67,22 @@ For implementation details, permissions, storage behavior, third-party resources
 - 在 Halo Console 中提供 AI 聊天和图像生成工作区。
 - 根据 AI Foundation 的能力默认值选择语言、多模态和图像生成模型。
 - 支持后台 Job、SSE 推送、停止生成、会话历史、搜索、标签、收藏、上下文摘要和消息编辑。
-- 支持图片及常见文本文件上传；图片通过插件后端代理上传到 Halo 附件库。
+- 支持图片及常见文本文件输入。图片经校验和重编码后由 Halo 附件服务保存。
 - 支持 Markdown、代码块、轻量 Mermaid 和有限 LaTeX 格式；渲染结果会经过本地打包的 DOMPurify 清理。
 - 支持按用户权限查看自己的调用记录或全部审计记录，并在插件设置中配置模型白名单、限流、配额和保留策略。
 
 ### 安装和配置
 
-1. 安装并启用 AI Foundation，配置至少一个语言/多模态模型和一个图像生成模型。
-2. 升级前请备份数据库、导出个人数据并确认本地草稿已同步。生成测试包后安装 `halo-ai-console-0.4.1-alpha.18.jar`，重载插件并刷新旧页面。此版使用独立的 v2 存储键，缺少归属证明的旧会话和个人库会保留但暂不显示。请先阅读[核验及回滚说明](PRIVACY.md#旧数据核验与回滚)。该版本仅用于测试。
+1. 安装并启用 [AI Foundation](https://www.halo.run/store/apps/app-acslk9nu) 1.0.1 或更高版本。聊天需要语言模型，图片输入需要多模态模型，生图需要图像生成模型及可用的附件存储。
+2. 升级前请备份数据库、导出个人数据并确认本地草稿已同步。生成测试包后安装 `halo-ai-console-0.4.1-beta.1.jar`，重载插件并刷新旧页面。此版使用独立的 v2 存储键，缺少归属证明的旧会话和个人库会保留但暂不显示。请先阅读[核验及回滚说明](PRIVACY.md#旧数据核验与回滚)。该版本仅用于测试。
 3. 在 Halo 插件设置中配置默认模型、允许使用的模型、并发与配额、图片大小和 Job/日志保留策略。
 4. 普通角色可查看本人调用摘要。本人审计详情需要审计角色，全站审计及旧扩展迁移需要插件管理员权限。
+
+### 使用前须知
+
+请给普通用户分配“使用和管理自己的 AI 对话”角色模板。切换账号或身份失效时会隐藏旧视图并清理已同步缓存，未确认的草稿按账号保留。禁用站点存储时仍可使用服务端数据，但无法保证离线恢复。摘要只改变发送给模型的上下文，保留原始消息。
+
+从设置页可导出个人数据，日志和任务各最多 10,000 条，截断与未核验项会单独提示。删除结果分项显示，审计日志默认保留，Halo 附件需另行处理。停用会尝试中断运行中的任务，卸载不会自动清除上述数据。
 
 ### 费用
 

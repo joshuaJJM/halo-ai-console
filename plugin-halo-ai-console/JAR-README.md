@@ -4,7 +4,11 @@ Halo AI Console is a community-maintained Halo Console plugin backed by AI Found
 
 This JAR provides AI chat, image generation, multimodal input, persisted conversations, background jobs, SSE updates, context management, model policy, and audit logs.
 
-Version: `0.4.1-alpha.18`
+Version: `0.4.1-beta.1`
+
+Verification build for Halo `>=2.25.0` with AI Foundation `>=1.0.1`. Install and enable AI Foundation first. Assign the ordinary conversation role to each intended user. The audit and administrator roles grant additional access.
+
+Snapshots require `_baseVersion`. Refresh old tabs after upgrading. Logs and Jobs are each capped at 10,000 entries per personal export. Deletion leaves Halo attachments in place and follows the administrator's audit retention policy.
 
 Back up the database and export personal data before upgrading. Older conversations and personal stores without proof of ownership require administrator verification. See [PRIVACY.md](PRIVACY.md) before upgrading or rolling back.
 

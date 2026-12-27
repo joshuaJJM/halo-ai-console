@@ -37,7 +37,7 @@
 ```text
 Halo AI Console: 0.3.5
 Halo: >=2.25.0
-AI Foundation: >=1.0.1
+AI Foundation: >=1.0.0-beta.5 (startup check, historical descriptor uses "*")
 License: GNU AGPL v3
 Artifact: halo-ai-console-0.3.5.jar
 Checksum: halo-ai-console-0.3.5.jar.sha256
@@ -46,12 +46,12 @@ Checksum: halo-ai-console-0.3.5.jar.sha256
 ## Next unpublished test build
 
 ```text
-Halo AI Console: 0.4.1-alpha.18
+Halo AI Console: 0.4.1-beta.1
 Halo: >=2.25.0
 AI Foundation: >=1.0.1
 License: GNU AGPL v3
-Artifact: halo-ai-console-0.4.1-alpha.18.jar
-Checksum: halo-ai-console-0.4.1-alpha.18.jar.sha256
+Artifact: halo-ai-console-0.4.1-beta.1.jar
+Checksum: halo-ai-console-0.4.1-beta.1.jar.sha256
 ```
 
-`0.4.1-alpha.18` is a source revision only. Publication requires maintainer review, a new immutable JAR, a matching SHA-256 file, and a new `v0.4.1-alpha.18` tag. The distributed `0.4.1-alpha.14` and published `0.3.5` artifacts remain unchanged.
+`0.4.1-beta.1` is reserved for verification. Publication requires maintainer review, a new immutable JAR, a matching SHA-256 file, and a new `v0.4.1-beta.1` tag. The distributed `0.4.1-alpha.14` and published `0.3.5` artifacts remain unchanged.

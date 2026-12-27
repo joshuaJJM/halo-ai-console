@@ -183,6 +183,16 @@ class StorageRegressionTest {
   }
 
   @Test
+  void missingLegacyIndexIsNotReportedAsZeroRecords() {
+    var api = new HaloAiConsoleEndpoint(client, null, null, null, false);
+    var request = principal("plugin:halo-ai-console:admin");
+    var result = (Map<?, ?>) ((EntityResponse<?>) api.legacyMigrationStatus(request).block()).entity();
+    assertThat(result.get("available")).isEqualTo(false);
+    assertThat(result.get("warning").toString()).contains("备份");
+    assertThat(result.containsKey("total")).isFalse();
+  }
+
+  @Test
   void auditAndAdminChecksRequireExactPermissions() {
     var view = HaloAiConsoleEndpoint.Permissions.from(java.util.Set.of(
       "ROLE_role-template-halo-ai-console-view-and-manage-own", "ROLE_super-role-readonly"));

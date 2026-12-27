@@ -21,7 +21,24 @@
     let identityRequest = null;
     const resetViews = new Set();
 
+    function forgetSynced(cache) {
+      ["selected", "settings", "call-logs"].forEach(cache.remove);
+      // Older versions kept pending bodies only in the recent sessions list.
+      // Keep the minimum recovery copy when an account leaves this browser.
+      try {
+        const pending = JSON.parse(cache.read("pending-session-sync") || "{}");
+        const recent = JSON.parse(cache.read("sessions") || "[]");
+        const drafts = recent.filter((session) => Object.hasOwn(pending, session.id));
+        if (drafts.length) cache.write("sessions", JSON.stringify(drafts));
+        else cache.remove("sessions");
+      } catch (_) {
+        // Unreadable browser state cannot safely be classified as synced.
+        // The old namespace stays inaccessible to the new login.
+      }
+    }
+
     function resetAccount(reason = "") {
+      if (current) forgetSynced(current.cache);
       current = null;
       identityRequest = null;
       resetViews.forEach((reset) => reset(reason));

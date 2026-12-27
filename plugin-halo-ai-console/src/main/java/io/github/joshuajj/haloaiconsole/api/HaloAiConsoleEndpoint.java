@@ -164,6 +164,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     this.attachmentService = attachmentService;
     if (!schedule) return;
     lifecycleDisposables.add(Flux.interval(Duration.ZERO, Duration.ofSeconds(10))
+      .onBackpressureDrop()
       .concatMap(tick -> heartbeatInstance().onErrorResume(error -> {
         log.warn("Cannot update AI Console heartbeat ({})", error.getClass().getSimpleName());
         return Mono.empty();
@@ -177,6 +178,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       }), 1)
       .subscribe());
     lifecycleDisposables.add(Flux.interval(Duration.ofMinutes(5), Duration.ofHours(6))
+      .onBackpressureDrop()
       .concatMap(tick -> cleanupExpiredRecords().onErrorResume(error -> {
         log.warn("AI Console retention cleanup failed ({})", error.getClass().getSimpleName());
         return Mono.empty();
@@ -995,7 +997,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
 
   private Mono<ServerResponse> uploadAttachment(ServerRequest request) {
     return owner(request).flatMap(owner -> settingsFor(owner)
-      .flatMap(settings -> request.multipartData().flatMap(parts -> {
+      .flatMap(settings -> throttleImageUpload(Mono.defer(request::multipartData).flatMap(parts -> {
         var file = firstFile(parts);
         var maxImageBytes = maxImageBytes(settings);
         if (file == null) {
@@ -1005,7 +1007,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         if (declaredLength > maxImageBytes || declaredLength > HARD_MAX_IMAGE_BYTES) {
           throw badRequest("图片大小超过管理员配置的上限。");
         }
-        return throttleImageUpload(DataBufferUtils.join(file.content(), (int) Math.min(maxImageBytes, HARD_MAX_IMAGE_BYTES) + 1)
+        return DataBufferUtils.join(file.content(), (int) Math.min(maxImageBytes, HARD_MAX_IMAGE_BYTES) + 1)
+          .switchIfEmpty(Mono.error(badRequest("上传图片不能为空。")))
           .onErrorMap(DataBufferLimitException.class, e -> badRequest("图片大小超过管理员配置的上限。"))
           .flatMap(buffer -> {
             try {
@@ -1018,13 +1021,13 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
                 .subscribeOn(Schedulers.boundedElastic())
                 .onErrorMap(ImageUploadPolicy.InvalidImageException.class,
                   error -> badRequest(error.getMessage()))
-                .flatMap(image -> forwardAttachmentUpload(file, image.bytes(),
+                .flatMap(image -> forwardAttachmentUpload(image.bytes(),
                   MediaType.parseMediaType(image.mediaType())));
             } finally {
               DataBufferUtils.release(buffer);
             }
-          }));
-      })));
+          });
+      }))));
   }
 
   private Mono<ServerResponse> throttleImageUpload(Mono<ServerResponse> operation) {
@@ -1033,12 +1036,16 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         return Mono.error(new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,
           "图片上传繁忙，请稍后重试。"));
       }
-      return operation.doFinally(signal -> IMAGE_UPLOAD_PERMITS.release());
+      return operation.timeout(Duration.ofMinutes(1))
+        .onErrorMap(java.util.concurrent.TimeoutException.class, error ->
+          new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, "图片上传超时，请检查附件库后重试。"))
+        .takeUntilOther(stopped.asMono())
+        .doFinally(signal -> IMAGE_UPLOAD_PERMITS.release());
     });
   }
 
-  private Mono<ServerResponse> forwardAttachmentUpload(FilePart file, byte[] bytes, MediaType mediaType) {
-    var filename = limitString(file.filename(), 255);
+  private Mono<ServerResponse> forwardAttachmentUpload(byte[] bytes, MediaType mediaType) {
+    var filename = "ai-upload-" + UUID.randomUUID() + ".png";
     return attachmentService.upload(null, null, filename,
         Flux.just(DefaultDataBufferFactory.sharedInstance.wrap(bytes)), mediaType)
       .flatMap(attachment -> attachmentService.getPermalink(attachment)
@@ -1049,11 +1056,12 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           response.put("status", status);
           return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(response);
         }))
+      .switchIfEmpty(Mono.error(new IllegalStateException("附件服务未返回文件或访问链接。")))
       .onErrorMap(error -> new ResponseStatusException(HttpStatus.BAD_GATEWAY,
         "Halo 附件服务无法保存该图片，请检查附件存储策略后重试。", error));
   }
 
-  private Mono<ServerResponse> legacyMigrationStatus(ServerRequest request) {
+  Mono<ServerResponse> legacyMigrationStatus(ServerRequest request) {
     return requireAdminPermission(request).then(owner(request)).flatMap(owner -> fetchStore(owner)
       .flatMap(store -> {
         var result = new LinkedHashMap<String, Object>();
@@ -1069,10 +1077,10 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
           return ServerResponse.ok().bodyValue(result);
         }
         return Mono.zip(
-            legacyRestItems(request, "halo-ai-sessions").map(items -> legacyItemsForOwner(items, owner.name()).size()).onErrorReturn(0),
-            legacyRestItems(request, "halo-ai-messages").map(items -> legacyItemsForOwner(items, owner.name()).size()).onErrorReturn(0),
-            legacyRestItems(request, "halo-ai-call-logs").map(items -> legacyItemsForOwner(items, owner.name()).size()).onErrorReturn(0),
-            legacyRestItems(request, "halo-ai-image-caches").map(items -> legacyItemsForOwner(items, owner.name()).size()).onErrorReturn(0)
+            legacyRestItems(request, "halo-ai-sessions").map(items -> legacyItemsForOwner(items, owner.name()).size()),
+            legacyRestItems(request, "halo-ai-messages").map(items -> legacyItemsForOwner(items, owner.name()).size()),
+            legacyRestItems(request, "halo-ai-call-logs").map(items -> legacyItemsForOwner(items, owner.name()).size()),
+            legacyRestItems(request, "halo-ai-image-caches").map(items -> legacyItemsForOwner(items, owner.name()).size())
           )
           .flatMap(tuple -> {
             result.put("sessions", tuple.getT1());
@@ -1082,6 +1090,12 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
             result.put("total", tuple.getT1() + tuple.getT2() + tuple.getT3() + tuple.getT4());
             result.put("migrated", false);
             return ServerResponse.ok().bodyValue(result);
+          })
+          .onErrorResume(ResponseStatusException.class, failure -> {
+            if (failure.getStatusCode() != HttpStatus.GONE) return Mono.error(failure);
+            return ServerResponse.ok().bodyValue(Map.of(
+              "available", false, "migrated", false,
+              "warning", "旧版扩展索引不可用，无法确认数量。请从备份或旧版插件导出。"));
           });
       }));
   }

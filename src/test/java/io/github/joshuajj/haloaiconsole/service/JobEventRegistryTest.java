@@ -11,6 +11,19 @@ import org.junit.jupiter.api.Test;
 
 class JobEventRegistryTest {
   @Test
+  void aThrottledRefreshCannotRewindNewerDeltas() {
+    var registry = new JobEventRegistry(java.time.Duration.ofMillis(10));
+    var reads = new java.util.concurrent.atomic.AtomicInteger();
+    var events = registry.reconnectingStream("owner/id", Map.of("status", "running"),
+      () -> Mono.just(switch (reads.incrementAndGet()) {
+        case 1 -> Map.of("status", "running", "updatedAt", 10, "content", "ab");
+        case 2 -> Map.of("status", "running", "updatedAt", 9, "content", "a");
+        default -> Map.of("status", "success", "updatedAt", 11, "content", "abc");
+      })).collectList().block(java.time.Duration.ofSeconds(2));
+    assertThat(events).extracting(item -> item.get("content")).containsExactly("ab", "ab", "abc");
+  }
+
+  @Test
   void remoteTerminalStateEndsTheStreamEvenWithoutLocalEvents() {
     var registry = new JobEventRegistry(java.time.Duration.ofMillis(10));
     var reads = new java.util.concurrent.atomic.AtomicInteger();

@@ -86,6 +86,11 @@ public final class JobEventRegistry {
           }
           return Flux.concat(Mono.just(new LinkedHashMap<>(latest)), Flux.merge(live, persisted));
         })
+        // A throttled snapshot may trail a live delta. Repeat the newer event as a
+        // heartbeat instead of replacing visible text with an earlier prefix.
+        .scan((last, next) -> !JobLifecyclePolicy.isTerminal(next.get("status"))
+          && last.get("updatedAt") instanceof Number previous && next.get("updatedAt") instanceof Number current
+          && previous.longValue() > current.longValue() ? last : next)
         .takeUntil(job -> JobLifecyclePolicy.isTerminal(job.get("status")))
         .doFinally(signal -> releaseListener(key, sink));
     });
