@@ -9,6 +9,37 @@ permissions:
   contents: read
 
 jobs:
+  halo-rbac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - version: '2.25.0'
+            sha256: 8fceb4ca4007ab7d7085a4b36c538035ec8328111d3729b85c9a844904ba1cad
+          - version: '2.25.4'
+            sha256: 537756c406ff013db34d47a3740093ed2cd1cbdedf5b3da34ca8017de61aa04e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Evaluate role templates with the Halo release's own RBAC parser
+        env:
+          HALO_VERSION: ${{ matrix.version }}
+          HALO_SHA256: ${{ matrix.sha256 }}
+        run: |
+          mkdir -p build/halo-contract
+          (
+            cd build/halo-contract
+            curl --fail --location --retry 3 --max-time 180 --output halo.jar \
+              "https://github.com/halo-dev/halo/releases/download/v${HALO_VERSION}/halo-${HALO_VERSION}.jar"
+            echo "$HALO_SHA256  halo.jar" | sha256sum --check -
+            jar xf halo.jar BOOT-INF/classes BOOT-INF/lib
+          )
+          java -cp "build/halo-contract/BOOT-INF/classes:build/halo-contract/BOOT-INF/lib/*" verification/HaloPermissions.java
+
   build-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 20

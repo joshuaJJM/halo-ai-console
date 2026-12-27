@@ -23,17 +23,16 @@ class RoleTemplateContractTest {
       "settings", "assets", "image-caches", "jobs", "jobs/events", "jobs/cancel", "me",
       "models/generate-text");
     assertThat(resources).doesNotContain("global-settings", "migration/status", "audit-logs");
-    assertThat(verbsFor(role, "call-logs")).containsExactlyInAnyOrder("get", "list");
+    assertThat(verbsFor(role, "call-logs")).containsExactly("list");
     assertThat(verbsFor(role, "sessions/snapshot")).containsExactly("update");
     assertThat(verbsFor(role, "jobs/cancel")).containsExactly("create");
     assertThat(verbsFor(role, "me")).containsExactlyInAnyOrder("get", "delete");
 
     var nonResourceUrls = nonResourceUrls(role);
-    assertThat(nonResourceUrls).contains(
+    assertThat(nonResourceUrls).containsExactlyInAnyOrder(
       "/apis/console.api.halo-ai-console.halo.run/v1alpha1/attachments/upload",
       "/apis/console.api.halo-ai-console.halo.run/v1alpha1/jobs/chat",
-      "/apis/console.api.halo-ai-console.halo.run/v1alpha1/jobs/image",
-      "/apis/console.api.halo-ai-console.halo.run/v1alpha1/models/*/generate-text");
+      "/apis/console.api.halo-ai-console.halo.run/v1alpha1/jobs/image");
   }
 
   @Test
@@ -42,6 +41,7 @@ class RoleTemplateContractTest {
     var admin = role("role-template-halo-ai-console-admin");
 
     assertThat(resourcesFor(audit, API_GROUP)).containsExactly("audit-logs");
+    assertThat(verbsFor(audit, "audit-logs")).containsExactly("list");
     assertThat(resourcesFor(admin, API_GROUP))
       .contains("call-logs", "audit-logs", "migration/status", "global-settings");
     assertThat(nonResourceUrls(audit)).isEmpty();
