@@ -218,6 +218,80 @@ test("a plain language slot cannot handle prior image context without an explici
   assert.equal(host.requests.find((r) => r.name === "POST jobs/chat").body.model, "vision-name");
 });
 
+function imageSourceHost({ url = "/upload/sample.png", inputSources = ["data"], retry = false } = {}) {
+  const host = modelHost({ withImage: true });
+  const sessions = host.handlers["GET sessions-with-messages"];
+  const options = host.handlers["GET model-options?enabled=true"];
+  host.handlers["GET sessions-with-messages"] = () => {
+    const [session] = sessions();
+    session.messages[0].files[0].url = url;
+    if (retry) session.messages.push({ id: "answer", role: "assistant", content: "prior result",
+      generation: { type: "chat", model: "vision-name" } });
+    return [session];
+  };
+  host.handlers["GET model-options?enabled=true"] = () => {
+    const items = options();
+    items[1].capabilities.language.inputSources = inputSources;
+    items.push({ name: "accepts-urls", modelType: "language",
+      capabilities: { language: { imageInput: true, inputSources: ["data", "url"] } } });
+    return items;
+  };
+  return host;
+}
+
+test("a data-only vision model blocks uploaded URLs without losing the draft or creating a Job", async () => {
+  const host = imageSourceHost();
+  const chat = await host.mount("HaloAiConsole");
+  chat.memory().onInput({ target: { value: "describe" } });
+  assert.match(chat.text(), /请选择支持图片 URL 的模型/);
+  assert.ok(chat.button("发送").disabled);
+  await chat.button("发送").onClick();
+  chat.memory().onKeydown({ key: "Enter", ctrlKey: true });
+  assert.equal(chat.memory().value, "describe");
+  assert.ok(!host.requests.some((r) => r.name.startsWith("POST ") || r.name.startsWith("PUT ")));
+  selectModel(chat, "accepts-urls");
+  assert.doesNotMatch(chat.text(), /请选择支持图片 URL 的模型/);
+  assert.equal(chat.button("发送").disabled, false);
+  await chat.button("发送").onClick();
+  assert.equal(host.requests.find((r) => r.name === "POST jobs/chat").body.model, "accepts-urls");
+});
+
+test("retry checks the original model before altering messages, even if the current selection accepts URLs", async () => {
+  const host = imageSourceHost({ retry: true });
+  const chat = await host.mount("HaloAiConsole");
+  selectModel(chat, "accepts-urls");
+  await chat.button("🔄 重试").onClick();
+  await host.tick();
+  assert.match(chat.text(), /请选择支持图片 URL 的模型/);
+  assert.ok(chat.button("🔄 重试"));
+  assert.ok(!host.requests.some((r) => r.name.startsWith("POST ") || r.name.startsWith("PUT ")));
+});
+
+test("embedded data and cleared image history remain compatible with data-only models", async () => {
+  for (const embedded of [true, false]) {
+    const host = imageSourceHost(embedded ? { url: "data:image/png;base64,AA==" } : {});
+    const chat = await host.mount("HaloAiConsole");
+    if (!embedded) chat.button("清除上下文").onClick();
+    chat.memory().onInput({ target: { value: "continue" } });
+    assert.equal(chat.button("发送").disabled, false);
+    await chat.button("发送").onClick();
+    const request = host.requests.find((r) => r.name === "POST jobs/chat");
+    assert.equal(request.body.model, "vision-name");
+    const file = request.body.requestMessages.flatMap((message) => message.parts).find((part) => part.type === "file");
+    if (embedded) assert.ok(file.data && !file.url);
+    else assert.equal(file, undefined);
+  }
+});
+
+test("models with unspecified image sources retain compatibility with attachment URLs", async () => {
+  const host = imageSourceHost({ inputSources: null });
+  const chat = await host.mount("HaloAiConsole");
+  chat.memory().onInput({ target: { value: "continue" } });
+  assert.equal(chat.button("发送").disabled, false);
+  await chat.button("发送").onClick();
+  assert.equal(host.requests.find((r) => r.name === "POST jobs/chat").body.model, "vision-name");
+});
+
 test("an unavailable or forbidden slot cannot silently select a different model", async () => {
   const host = modelHost({ policy: { allowedModels: ["plain-name", "disabled"] } });
   const options = host.handlers["GET model-options?enabled=true"];

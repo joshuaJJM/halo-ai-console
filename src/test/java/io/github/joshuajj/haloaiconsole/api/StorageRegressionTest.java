@@ -24,6 +24,34 @@ import run.halo.app.extension.ReactiveExtensionClient;
 
 class StorageRegressionTest {
   @Test
+  void malformedSnapshotAttachmentsAreClientErrorsAndNeverExposeTheirContent() {
+    var api = new HaloAiConsoleEndpoint(client, null, null, null, false);
+    for (var bad : List.of(
+      Map.of("files", List.of(Map.of("type", "private-value", "mediaType", "image/png"))),
+      Map.of("files", List.of(Map.of("size", "private-value"))),
+      Map.of("files", List.of(Map.of("size", -1))),
+      Map.of("files", java.util.Collections.singletonList(null)),
+      Map.of("images", List.of(Map.of("private-value", 1))),
+      Map.of("images", java.util.Collections.singletonList(null)))) {
+      var message = new HashMap<String, Object>(bad);
+      message.put("id", "msg-1");
+      message.put("role", "user");
+      assertThatThrownBy(() -> api.normalizeSessionSnapshot("chat-1", "team",
+        Map.of("messages", List.of(message)), 1024))
+        .isInstanceOfSatisfying(ResponseStatusException.class, error -> {
+          assertThat(error.getStatusCode().value()).isEqualTo(400);
+          assertThat(error.getReason()).isNotBlank().doesNotContain("private-value", "com.fasterxml");
+        });
+    }
+    var file = Map.of("name", "photo.png", "mediaType", "image/png", "size", 12,
+      "attachmentName", "file-1", "url", "/upload/photo.png");
+    var valid = Map.of("id", "msg-1", "role", "user", "files", List.of(file));
+    var snapshot = api.normalizeSessionSnapshot("chat-1", "team", Map.of("messages", List.of(valid)), 1024);
+    assertThat((List<?>) snapshot.get("messages")).hasSize(1);
+    assertThat(db).isEmpty();
+  }
+
+  @Test
   void corruptUsageStateCannotSilentlyResetRateOrTokenLimits() {
     var daily = new DailyUsage(new ObjectMapper());
     for (var key : List.of("tokens", "reservations", "requestTimes")) {

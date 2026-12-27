@@ -16,7 +16,8 @@
     throw new Error("Halo AI Console 前端状态模块未正确打包。");
   }
   const { EXPORT_LIMITS, exportNotice, deletionResult } = window.HaloAiPersonalData;
-  const { normalizeOption, modelPool, defaultModel } = window.HaloAiModelSelection;
+  const { normalizeOption, modelPool, defaultModel, supportsImageUrl } = window.HaloAiModelSelection;
+  const IMAGE_URL_WARNING = "当前对话包含附件图片，所选模型不接受图片 URL。请选择支持图片 URL 的模型后发送。";
 
   const API = "/apis/console.api.aifoundation.halo.run/v1alpha1";
   const CHAT_API = "/apis/console.api.halo-ai-console.halo.run/v1alpha1";
@@ -965,18 +966,16 @@
       }));
       const languageModels = computed(() => pools.value.chat);
       const multimodalModels = computed(() => pools.value.multimodal);
-      const chatInputKind = computed(() => {
+      const chatInput = computed(() => {
         const session = current.value;
         // Preview the same recent context sent to the model, including previously attached images.
         const draft = { role: "user", content: "…", files: files.value, createdAt: Date.now() };
         const messages = contextMessages([...(session?.messages || []), draft], session?.contextClearedAt || 0);
-        const withImage = messages.some((message) =>
-          message.files?.some((file) => String(file.mediaType || "").startsWith("image/"))
-          || message.images?.some((image) => String(image || "").startsWith("data:image/")));
-        return withImage ? "multimodal" : "chat";
+        return chatRequirements(messages);
       });
       const composerKind = computed(() =>
-        mode.value === "image" || /^\/image\b/i.test(input.value.trim()) ? "image" : chatInputKind.value);
+        mode.value === "image" || /^\/image\b/i.test(input.value.trim()) ? "image" : chatInput.value.kind);
+      const needsImageUrl = computed(() => composerKind.value === "multimodal" && chatInput.value.imageUrl);
       const composerPool = computed(() => pools.value[composerKind.value]);
       const composerDefault = computed(() =>
         defaultModel(composerPool.value, globalSettings.value, modelSlots.value, composerKind.value));
@@ -984,6 +983,7 @@
         ? composerDefault.value : composerPool.value.find((item) => item.name === modelName.value));
       const modelWarning = computed(() => {
         if (modelLoadError.value) return modelLoadError.value;
+        if (needsImageUrl.value && !supportsImageUrl(activeModel.value)) return IMAGE_URL_WARNING;
         if (activeModel.value || !models.value.length) return "";
         const type = composerKind.value === "image" ? "图像生成" : composerKind.value === "multimodal" ? "支持图片输入的语言" : "语言";
         if (!composerPool.value.length) return `没有可用的${type}模型，请联系管理员检查启用状态及允许列表。`;
@@ -1005,7 +1005,10 @@
         { label: composerDefault.value ? `默认（${composerDefault.value.label}）` : "默认（不可用）", value: "default" },
         ...(modelName.value !== "default" && !activeModel.value
           ? [{ label: "原选择不可用", value: modelName.value, disabled: true }] : []),
-        ...composerPool.value.map((item) => ({ label: `${item.label}（${modelTypeLabel(item.modelType)}）`, value: item.name })),
+        ...composerPool.value.map((item) => {
+          const disabled = needsImageUrl.value && !supportsImageUrl(item);
+          return { label: `${item.label}（${disabled ? "不支持图片 URL" : modelTypeLabel(item.modelType)}）`, value: item.name, disabled };
+        }),
       ]);
 
       function allowSessionWrite(sessionId, notify = true) {
@@ -1835,12 +1838,26 @@
         }
       }
 
-      function resolveModel(kind, requestedModel) {
+      function chatRequirements(messages) {
+        let kind = "chat";
+        for (const message of messages) {
+          if (message.images?.some((image) => String(image || "").startsWith("data:image/"))) kind = "multimodal";
+          for (const file of message.files || []) {
+            if (!String(file.mediaType || "").startsWith("image/")) continue;
+            kind = "multimodal";
+            if (!file.data && file.url && !String(file.url).startsWith("data:")) return { kind, imageUrl: true };
+          }
+        }
+        return { kind, imageUrl: false };
+      }
+
+      function resolveModel(kind, requestedModel, imageUrl = false) {
         const pool = pools.value[kind];
         const name = requestedModel || modelName.value;
         const model = name === "default" && !requestedModel
           ? defaultModel(pool, globalSettings.value, modelSlots.value, kind) : pool.find((item) => item.name === name);
         if (!model) throw new Error("模型未配置、已停用或不支持当前输入，请检查设置或手动选择模型。");
+        if (imageUrl && !supportsImageUrl(model)) throw new Error(IMAGE_URL_WARNING);
         return model.name;
       }
 
@@ -1857,8 +1874,7 @@
         return latestUserIndex >= 0 ? valid.slice(Math.max(0, latestUserIndex - 6)) : valid.slice(-8);
       }
 
-      function toUiMessages(messages, contextClearedAt, session = current.value) {
-        const scoped = contextMessages(messages, contextClearedAt);
+      function toUiMessages(scoped, session) {
         const mapped = scoped.map((item) => {
           const content = typeof item.content === "string" ? item.content.trim() : "";
           const parts = [
@@ -2210,11 +2226,11 @@
         if (!session) return;
         const startedAt = Date.now();
         cleanCurrentSession(session);
-        const requestMessages = toUiMessages(session.messages, session.contextClearedAt || 0, session);
+        const scoped = contextMessages(session.messages, session.contextClearedAt || 0);
+        const requestMessages = toUiMessages(scoped, session);
         if (!requestMessages.length) throw new Error("没有可发送的有效消息，请重新输入内容后再试。");
-        const hasImageInput = requestMessages.some((message) => message.parts?.some((part) =>
-          part.type === "file" && String(part.mediaType || "").startsWith("image/")));
-        const model = resolveModel(hasImageInput ? "multimodal" : "chat", requestedModel);
+        const { kind, imageUrl } = chatRequirements(scoped);
+        const model = resolveModel(kind, requestedModel, imageUrl);
         const assistant = {
           id: uid("assistant"), role: "assistant", content: "", reasoning: "", reasoningOpen: true,
           generation: { type: "chat", model }, createdAt: Date.now(),
@@ -2365,7 +2381,7 @@
 
       async function send() {
         const prompt = input.value.trim();
-        if (!prompt || loading.value || !activeModel.value) return;
+        if (!prompt || loading.value || !activeModel.value || modelWarning.value) return;
         if (!current.value || !allowSessionWrite(current.value.id)) return;
         const target = sessionTarget(current.value);
         const session = resolveSessionTarget(target);
@@ -2537,20 +2553,32 @@
         if (!generation && !window.confirm("这条历史回复没有保存模型信息。将使用当前模式和模型重新生成，是否继续？")) {
           return;
         }
+        const prompt = message.content || "";
+        const wantsImage = generation?.type === "image"
+          || (!generation && (mode.value === "image" || /^\/image\b/i.test(prompt)));
+        const branch = messages.slice(0, index + 1);
+        if (!wantsImage) {
+          const { kind, imageUrl } = chatRequirements(contextMessages(branch, session.contextClearedAt));
+          try {
+            resolveModel(kind, generation?.model, imageUrl);
+          } catch (cause) {
+            error.value = cause.message === IMAGE_URL_WARNING && generation?.model
+              ? "原回复使用的模型不接受图片 URL，无法重试。请选择支持图片 URL 的模型后在输入框重新发送。"
+              : cause.message;
+            return;
+          }
+        }
         const originalMessages = messages.slice();
-        session.messages = messages.slice(0, index + 1);
+        session.messages = branch;
         session.updatedAt = Date.now();
         persistSession(session);
         scrollTargetIfVisible(target);
         loading.value = true;
         activeSessionId.value = target.sessionId;
         error.value = "";
-        const prompt = message.content || "";
         const attachedFiles = Array.isArray(message.files) ? message.files : [];
         const lifecycle = {};
         try {
-          const wantsImage = generation?.type === "image"
-            || (!generation && (mode.value === "image" || /^\/image\b/i.test(prompt)));
           if (wantsImage) {
             await sendImage(prompt.replace(/^\/image\b/i, "").trim() || prompt, attachedFiles, target,
               generation?.model, lifecycle);
@@ -2968,7 +2996,7 @@
               h("span", { class: "hint" }, "Ctrl / Cmd + Enter 发送"),
               loading.value
                 ? h(Button, { type: "secondary", onClick: stopGeneration }, () => `停止生成${currentActiveJobs.value.length > 1 ? `（${currentActiveJobs.value.length}）` : ""}`)
-                : h(Button, { type: "primary", disabled: !input.value.trim() || !activeModel.value || !!currentSyncConflict.value, onClick: send }, () => "发送"),
+                : h(Button, { type: "primary", disabled: !input.value.trim() || !activeModel.value || !!modelWarning.value || !!currentSyncConflict.value, onClick: send }, () => "发送"),
             ]),
           ]),
         ]),

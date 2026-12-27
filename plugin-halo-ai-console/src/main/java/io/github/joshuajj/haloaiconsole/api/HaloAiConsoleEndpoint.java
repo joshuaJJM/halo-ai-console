@@ -334,16 +334,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
         }
         return settingsFor(owner).flatMap(settings -> {
           var maxImageBytes = maxImageBytes(settings);
-          var messages = listOfMaps(body.get("messages"));
-          if (messages.size() > MAX_MESSAGES_PER_SESSION) {
-            throw badRequest("单个会话中的消息数量超过限制。");
-          }
-          var session = sessionFromMap(name, owner.name(), body);
-          var savedMessages = messages.stream()
-            .map(message -> messageToMap(messageFromMap(name, owner.name(), message, maxImageBytes)))
-            .collect(Collectors.toList());
-          var snapshot = sessionToMap(session, savedMessages);
-          enforceSessionSize(snapshot);
+          var snapshot = normalizeSessionSnapshot(name, owner.name(), body, maxImageBytes);
           return updateSessionStore(owner, name, data -> {
             var storedSession = readMapValue(data.get("session"));
             var storedVersion = sessionVersion(storedSession);
@@ -1697,6 +1688,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
   }
 
   private AiChatMessage messageFromMap(String sessionId, String owner, Map<String, Object> body, long maxImageBytes) {
+    if (body == null) throw badRequest("会话消息不能为空，请检查 messages 列表。");
     var id = stringValue(body.get("id"));
     if (id.isBlank()) {
       throw badRequest("缺少消息标识。");
@@ -1724,10 +1716,17 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     spec.setPromptTokens(intValue(body.get("promptTokens")));
     spec.setCompletionTokens(intValue(body.get("completionTokens")));
     spec.setTotalTokens(intValue(body.get("totalTokens")));
-    spec.setFiles(validateAttachments(objectMapper.convertValue(body.getOrDefault("files", List.of()),
-      new TypeReference<List<AiChatMessage.Attachment>>() {}), maxImageBytes));
-    spec.setImages(validateImages(objectMapper.convertValue(body.getOrDefault("images", List.of()),
-      new TypeReference<List<String>>() {}), maxImageBytes));
+    List<AiChatMessage.Attachment> files;
+    List<String> images;
+    try {
+      files = objectMapper.convertValue(body.get("files"), new TypeReference<List<AiChatMessage.Attachment>>() {});
+      images = objectMapper.convertValue(body.get("images"), new TypeReference<List<String>>() {});
+    } catch (IllegalArgumentException malformed) {
+      // Jackson errors can contain user content. Only describe the accepted request shape.
+      throw badRequest("消息附件格式无效，请检查 files 和 images 列表。附件媒体类型请使用 mediaType 字段。");
+    }
+    spec.setFiles(validateAttachments(files, maxImageBytes));
+    spec.setImages(validateImages(images, maxImageBytes));
     message.setSpec(spec);
     return message;
   }
@@ -2771,7 +2770,12 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
 
   Map<String, Object> normalizeSessionSnapshot(String sessionId, String owner, Map<String, Object> body,
     long maxImageBytes) {
-    var messages = listOfMaps(body.get("messages"));
+    List<Map<String, Object>> messages;
+    try {
+      messages = listOfMaps(body.get("messages"));
+    } catch (IllegalArgumentException malformed) {
+      throw badRequest("会话格式无效，messages 必须是消息对象列表。");
+    }
     if (messages.size() > MAX_MESSAGES_PER_SESSION) {
       throw badRequest("单个会话中的消息数量超过限制，请新建会话后重试。");
     }
@@ -3315,6 +3319,8 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
       throw badRequest("单条消息中的附件数量超过限制。");
     }
     files.forEach(file -> {
+      if (file == null) throw badRequest("附件列表包含空项，请移除后重试。");
+      if (file.getSize() != null && file.getSize() < 0) throw badRequest("附件大小不能为负数。");
       file.setName(limitString(file.getName(), 240));
       file.setMediaType(validateMediaType(file.getMediaType()));
       file.setUrl(limitString(file.getUrl(), 2048));
@@ -3337,6 +3343,7 @@ public class HaloAiConsoleEndpoint implements CustomEndpoint, DisposableBean {
     }
     return images.stream()
       .map(image -> {
+        if (image == null) throw badRequest("图片列表包含空项，请移除后重试。");
         validateDataUrlSize(image, maxImageBytes);
         return limitString(image, MAX_DATA_URL_LENGTH);
       })

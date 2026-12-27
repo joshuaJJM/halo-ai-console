@@ -75,5 +75,12 @@
     return legacy.length === 1 ? legacy[0] : undefined;
   }
 
-  return { normalizeOption, modelPool, defaultModel };
+  function supportsImageUrl(model) {
+    const sources = model?.raw?.capabilities?.language?.inputSources;
+    // Older model metadata may omit inputSources. Only reject an explicit restriction.
+    return !Array.isArray(sources) || !sources.length
+      || sources.some((source) => String(source).trim().toLowerCase() === "url");
+  }
+
+  return { normalizeOption, modelPool, defaultModel, supportsImageUrl };
 });

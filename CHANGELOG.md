@@ -2,7 +2,22 @@
 
 本项目遵循 Semantic Versioning。历史制品一经发布即保持不变。
 
-## [0.4.1-beta.3] - 2026-12-27 (unpublished candidate)
+## [0.4.1-beta.4] - 2026-12-27 (unpublished candidate)
+
+### Fixed
+
+- 修复会话快照及生成请求遇到不合法的附件字段时返回 500 的问题。现在返回 400 和可操作的字段提示。插件在写入会话或创建任务前完成校验。
+- 模型明确不支持图片 URL 时，带附件链接的对话在发送前会提示更换模型。重试前先检查模型，避免覆盖原回复。内嵌图片和不带图片的对话保持可用。
+
+### Compatibility
+
+- Halo `>=2.25.0`，AI Foundation `>=1.0.1`。此次补丁不改变存储格式或权限。附件使用 `mediaType` 字段，模型需支持实际输入来源。
+
+### Breaking Changes
+
+- 从 0.3.5 升级请先备份、同步草稿、导出并升级 AI Foundation。新数据使用 v2 键，旧数据需核验，快照需提供 `_baseVersion`，审计详情需单独授权。详见[核验和回滚](https://github.com/joshuaJJM/halo-ai-console/blob/main/PRIVACY.md#旧数据核验与回滚)。
+
+## [0.4.1-beta.3] - 2026-12-27 (unpublished verification build)
 
 ### Fixed
 

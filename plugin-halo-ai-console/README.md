@@ -24,6 +24,7 @@ This project is not an official Halo project and does not use the official Halo 
 - Backend jobs enforce model, context, output and image limits. Per-account daily ConfigMaps track concurrent reservations, request times and token usage. Unsettled charges keep their token cost until the counter is updated. Corrupt usage data pauses model calls. Requests over quota return 429.
 - The optional `X-Halo-AI-Account` request header must match the authenticated account when provided. A mismatch returns 409. On an identity change the UI clears synced caches and retains pending drafts in their original namespace. Chat generation has a five-minute limit. Image generation and attachment submission share a four-minute limit. SSE connections recheck stored state every ten seconds.
 - Personal exports distinguish `jobsTruncated`, `logsTruncated` and `unverifiedResources`. Deletion responses include per-step counts, `auditLogsRetained` and `attachmentsRetained`. Session markers remain for at least 30 days and longer when legacy copies cannot be ruled out.
+- Session attachments in `messages[].files[]` use `name`, `mediaType`, `size`, `attachmentName`, `url` or `data`. Do not copy the request part's `type` into a session attachment. Malformed attachment structures return 400. The composer and retry action check whether a model accepts uploaded image URLs when the provider declares input sources.
 
 ## Source build and review
 
@@ -78,9 +79,9 @@ The plugin installs these role templates:
 
 ## Build Artifact
 
-Current plugin version: `0.4.1-beta.3`.
+Current plugin version: `0.4.1-beta.4`.
 
-Next packaged jar: `halo-ai-console-0.4.1-beta.3.jar`.
+Next packaged jar: `halo-ai-console-0.4.1-beta.4.jar`.
 
 Historical packaged jars are committed under the repository `dist/` directory for quick download and regression comparison.
 
@@ -88,7 +89,7 @@ Historical packaged jars are committed under the repository `dist/` directory fo
 
 Halo AI Console 是社区维护的 Halo Console 插件。用户选择“默认”时优先使用插件管理员指定的模型，未指定时读取 AI Foundation 的语言或图像生成默认配置。AI Foundation 1.0.1 没有单独的多模态默认项，带图输入需要支持图片的语言模型。无法确认可用默认项时请手动选择模型。
 
-升级到 `0.4.1-beta.3` 前请备份数据库并完成个人导出，重载插件后刷新所有旧页面。会话快照仍要求 `_baseVersion`。新数据使用独立 v2 键，旧数据需按[隐私说明](../PRIVACY.md#旧数据核验与回滚)核验。普通用户调用摘要使用 `GET /call-logs`，审计详情和全站日志需要相应角色。该预发布版本仅用于测试，不能替换已发布制品。
+升级到 `0.4.1-beta.4` 前请备份数据库并完成个人导出，重载插件后刷新所有旧页面。会话快照仍要求 `_baseVersion`。新数据使用独立 v2 键，旧数据需按[隐私说明](../PRIVACY.md#旧数据核验与回滚)核验。普通用户调用摘要使用 `GET /call-logs`，审计详情和全站日志需要相应角色。该预发布版本仅用于测试，不能替换已发布制品。
 
 插件本身免费。使用模型可能产生由 AI Foundation 中配置的第三方服务商收取的 API 费用，费用由 Halo 站点管理员承担。停用相关模型、删除 API 配置或禁用插件即可停止新的调用。
 

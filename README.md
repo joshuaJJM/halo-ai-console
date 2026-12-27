@@ -22,7 +22,7 @@ Halo AI Console 是一个由社区维护的 Halo Console 插件，基于 AI Foun
 
 The plugin source lives in [`plugin-halo-ai-console`](plugin-halo-ai-console/).
 
-Current plugin version: `0.4.1-beta.3`.
+Current plugin version: `0.4.1-beta.4`.
 
 Back up the database and export personal data before upgrading. New records use account-bound v2 keys. Unverified older sessions and personal stores are retained but require administrator verification. See [PRIVACY.md](PRIVACY.md).
 
@@ -41,7 +41,7 @@ The plugin descriptor declares AI Foundation as the required dependency `>=1.0.1
 The current verification build is:
 
 ```text
-halo-ai-console-0.4.1-beta.3.jar
+halo-ai-console-0.4.1-beta.4.jar
 ```
 
 The `dist/` directory keeps only immutable historical packaged jars for quick download and regression comparison. It does not contain unreleased development builds. A successful Gradle build verifies the packaged files and installation examples, then writes a matching `.jar.sha256` file beside the JAR in `build/libs/`.
@@ -76,13 +76,13 @@ For implementation details, permissions, storage behavior, third-party resources
 ### 安装和配置
 
 1. 安装并启用 [AI Foundation](https://www.halo.run/store/apps/app-acslk9nu) 1.0.1 或更高版本。聊天需要语言模型，图片输入需要多模态模型，生图需要图像生成模型及可用的附件存储。
-2. 升级前请备份数据库、导出个人数据并确认本地草稿已同步。生成测试包后安装 `halo-ai-console-0.4.1-beta.3.jar`，重载插件并刷新旧页面。此版使用独立的 v2 存储键，缺少归属证明的旧会话和个人库会保留但暂不显示。请先阅读[核验及回滚说明](PRIVACY.md#旧数据核验与回滚)。该版本仅用于测试。
+2. 升级前请备份数据库、导出个人数据并确认本地草稿已同步。生成测试包后安装 `halo-ai-console-0.4.1-beta.4.jar`，重载插件并刷新旧页面。此版使用独立的 v2 存储键，缺少归属证明的旧会话和个人库会保留但暂不显示。请先阅读[核验及回滚说明](PRIVACY.md#旧数据核验与回滚)。该版本仅用于测试。
 3. 确认 Halo 控制台附件存储策略与分组可用，在插件设置中配置默认模型、允许使用的模型、并发与配额、图片大小和 Job/日志保留策略。
 4. 普通角色可读取 AI Foundation 模型选项和默认模型名称、查看本人调用摘要。本人审计详情需要审计角色，全站审计及旧扩展迁移需要插件管理员权限。插件管理员指定的默认模型优先于 AI Foundation 的默认配置。无法确认可用默认项时请手动选取，带图片的对话需要支持识图的语言模型。
 
 ### 使用前须知
 
-带图提问需要模型支持图片 URL，并且能访问经 Halo 核验的附件链接。如果模型仅支持内嵌图片数据，即使附件上传成功，模型也可能拒绝识图请求。请更换支持图片 URL 的模型。
+带图提问需要模型支持图片 URL，并且能访问经 Halo 核验的附件链接。模型明确声明仅支持内嵌图片数据时，界面会在发送和重试前提示更换模型。模型未声明输入来源时请先向服务商确认。
 
 请给普通用户分配“使用和管理自己的 AI 对话”角色模板。切换账号或身份失效时会隐藏旧视图并清理已同步缓存，未确认的草稿按账号保留。禁用站点存储时仍可使用服务端数据，但无法保证离线恢复。摘要只改变发送给模型的上下文，保留原始消息。
 
